@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import * as XLSX from "xlsx";
+import AlfonView from "./Alfon";
 
 /* ============================================================
    ניהול חדרים (פנימייה) - מודול עצמאי
@@ -715,6 +716,7 @@ export default function DormRoomsTab({ C, currentUser, showToast, loadKey, saveK
     ["list", "רשימת בחורים"],
     ["rooms", "חדרים וקבצים"],
     ["phone", `☎️ טלפון${students.some(ivrPending) ? ` (${students.filter(ivrPending).length})` : ""}`],
+    ...(isAdmin ? [["alfon", "🔗 אלפון"]] : []),
   ];
 
   return (
@@ -763,6 +765,9 @@ export default function DormRoomsTab({ C, currentUser, showToast, loadKey, saveK
       )}
       {view === "phone" && (
         <PhoneView {...{ C, card, input, btn, students, ivrLog, isAdmin, canEdit, busy, markSeen, setEditStudent }} />
+      )}
+      {view === "alfon" && isAdmin && (
+        <AlfonView {...{ C, card, input, btn, students, rooms, currentUser, loadKey, saveKey, mutateStudents, run, busy, toast }} />
       )}
       {view === "rooms" && (
         <RoomsView {...{ C, card, input, btn, sortedRooms, roomInfo, saveRoom, deleteRoom, canEdit, handleImportFile, exportExcel, printByRooms, printMap, busy }} />
