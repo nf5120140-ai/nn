@@ -40,6 +40,15 @@ function similarity(a, b) {
   return Math.min(1, dice + (lastA && lastA === lastB ? 0.25 : 0));
 }
 
+/** להמלצה אוטומטית: גם השם הפרטי וגם שם המשפחה צריכים להיות כמעט זהים (שמואל/שמעון לא עובר) */
+function safeSameName(a, b) {
+  const ta = nk(a).split(" "), tb = nk(b).split(" ");
+  if (ta.length < 2 || tb.length < 2) return false;
+  // דמיון "נקי" של מילה מול מילה (בלי הבונוס של שם משפחה זהה)
+  const plain = (x, y) => (x === y ? 1 : Math.max(0, similarity(x, y) - (x.split(" ").pop() === y.split(" ").pop() ? 0.25 : 0)));
+  return plain(ta[0], tb[0]) >= 0.6 && plain(ta.slice(1).join(" "), tb.slice(1).join(" ")) >= 0.7;
+}
+
 const EXTRA = [
   ["wing", "אגף / קומה", "לפי החדר"],
   ["shiur", "שיעור / שנתון", ""],
@@ -116,14 +125,23 @@ function PullPart({ C, card, btn, students, rooms, currentUser, loadKey, saveKey
     const freeS = students.filter((s) => !used.has(s.id));
     unmatched.forEach((a) => {
       a.suggest = freeS.map((s) => ({ s, sc: similarity(a.name, s.name) })).filter((x) => x.sc >= 0.45).sort((x, y) => y.sc - x.sc).slice(0, 3);
+      // המלצה: הצעה אחת חזקה וברורה (ושלבחור בישיבוס אין כבר טלפון תקין אחר)
+      const [b1, b2] = a.suggest;
+      a.rec = b1 && b1.sc >= 0.8 && safeSameName(a.name, b1.s.name) && (!b2 || b2.sc <= b1.sc - 0.15) && phoneOk(a.phone) && !phoneOk(b1.s.phone) ? b1.s.id : "";
     });
+    // אותו בחור בישיבוס לא יומלץ לשני בחורים שונים מהאלפון
+    const recCount = new Map();
+    unmatched.forEach((a) => { if (a.rec) recCount.set(a.rec, (recCount.get(a.rec) || 0) + 1); });
+    unmatched.forEach((a) => { if (a.rec && recCount.get(a.rec) > 1) a.rec = ""; });
 
     const items = []; // { id, kind, s, a, label, from, to, patch }
     pairs.forEach(({ a, s, how }) => {
       if (a.name && nk(a.name) !== nk(s.name)) items.push({ id: `n:${s.id}`, kind: "name", s, a, from: s.name, to: a.name, patch: { name: a.name } });
       if (how === "name" && a.phone && digits(s.phone) !== a.phone) {
         const kind = !s.phone ? "phoneAdd" : "phone";
-        items.push({ id: `p:${s.id}`, kind, s, a, from: s.phone || "", to: a.phone, patch: { phone: a.phone }, warn: !phoneOk(a.phone) });
+        // המלצה: להוסיף טלפון תקין כשאין, או להחליף טלפון שגוי בתקין
+        const rec = phoneOk(a.phone) && (!s.phone || !phoneOk(s.phone));
+        items.push({ id: `p:${s.id}`, kind, s, a, from: s.phone || "", to: a.phone, patch: { phone: a.phone }, warn: !phoneOk(a.phone), rec });
       }
       const myRoom = s.room != null && s.room !== "" ? String(Number(s.room)) : "";
       if (a.room !== myRoom && (a.room || myRoom)) {
@@ -140,10 +158,20 @@ function PullPart({ C, card, btn, students, rooms, currentUser, loadKey, saveKey
     ["name", "✏️ השם כתוב אחרת", "הבחור זוהה לפי הטלפון, אבל השם שונה. איזה כתיב נכון?"],
     ["phoneAdd", "📞 חסר טלפון בישיבוס", "הבחור זוהה לפי השם, ובאלפון יש לו טלפון"],
     ["phone", "📞 טלפון שונה", "הבחור זוהה לפי השם, אבל הטלפון שונה"],
-    ["room", "🛏️ חדר שונה", "בדרך כלל ישיבוס הוא המעודכן – שנה רק אם אתה בטוח"],
+    ["room", "🛏️ חדר שונה", "ההמלצה: להשאיר כמו בישיבוס (הוא המעודכן). שנה רק אם אתה בטוח"],
   ].map(([k, t, d]) => ({ k, t, d, list: cmp.items.filter((x) => x.kind === k) })).filter((g) => g.list.length) : [];
 
   const chosen = cmp ? cmp.items.filter((x) => pick[x.id] && x.patch) : [];
+  const recItems = cmp ? cmp.items.filter((x) => x.rec && x.patch) : [];
+  const recLinks = cmp ? cmp.unmatched.filter((a) => a.rec) : [];
+  const recTotal = recItems.length + recLinks.length;
+  const decide = cmp ? cmp.items.filter((x) => !x.rec && x.patch && x.kind !== "room").length + cmp.unmatched.filter((a) => !a.rec).length : 0;
+  const [onlyDecide, setOnlyDecide] = useState(true);
+  function acceptRecs() {
+    setPick((p) => { const n = { ...p }; recItems.forEach((x) => { n[x.id] = true; }); return n; });
+    setLinks((l) => { const n = { ...l }; recLinks.forEach((a) => { n[a.i] = a.rec; }); return n; });
+    toast(`סומנו ${recTotal} המלצות – עדיין לא נשמר. בדוק ולחץ "שמור"`);
+  }
   const linkCount = Object.values(links).filter((v) => v && v !== "new").length;
   const newCount = Object.values(links).filter((v) => v === "new").length;
   const total = chosen.length + linkCount + newCount;
@@ -247,9 +275,25 @@ function PullPart({ C, card, btn, students, rooms, currentUser, loadKey, saveKey
           {" "}הותאמו <b>{cmp.pairs.length}</b>: {cmp.pairs.filter((p) => p.how === "phone").length} לפי טלפון, {cmp.pairs.filter((p) => p.how === "name").length} לפי שם.</div>
         {!cmp.items.length && !cmp.unmatched.length && <div className="text-sm mt-2 font-bold">✅ אין הבדלים שדורשים החלטה.</div>}
         <div className="text-xs mt-2" style={{ color: C.steel }}>כל ההחלטות מתחילות ב"השאר". רק מה שתסמן ישתנה, ורק בישיבוס.</div>
+        {recTotal > 0 && (
+          <div className="mt-3 p-3" style={{ borderRadius: 14, background: "#E8F1FB", border: "1px solid #A9C8EC" }}>
+            <div className="text-sm font-bold mb-1">💡 {recTotal} שינויים בטוחים</div>
+            <div className="text-xs mb-2">
+              {recItems.filter((x) => x.kind === "phoneAdd").length > 0 && <>הוספת טלפון לבחורים שאין להם ({recItems.filter((x) => x.kind === "phoneAdd").length}). </>}
+              {recItems.filter((x) => x.kind === "phone").length > 0 && <>החלפת טלפון שגוי בתקין ({recItems.filter((x) => x.kind === "phone").length}). </>}
+              {recLinks.length > 0 && <>חיבור בחורים עם שם כמעט זהה ({recLinks.length}). </>}
+              שמות וחדרים לא משתנים בהמלצות.
+            </div>
+            <button className="w-full py-2 text-sm font-bold" style={btn(true)} onClick={acceptRecs}>סמן את כל ההמלצות</button>
+          </div>
+        )}
+        <label className="flex items-center gap-2 mt-3 text-sm font-bold">
+          <input type="checkbox" checked={onlyDecide} onChange={(e) => setOnlyDecide(e.target.checked)} />
+          הצג רק מה שצריך את ההחלטה שלך ({decide})
+        </label>
       </div>
 
-      {groups.map((g) => (
+      {groups.map((g) => ({ ...g, list: onlyDecide ? g.list.filter((x) => !x.rec && x.patch && g.k !== "room") : g.list })).filter((g) => g.list.length).map((g) => (
         <div key={g.k} className="p-4 mb-3" style={card}>
           <div className="flex items-center justify-between">
             <div className="font-black">{g.t} ({g.list.length})</div>
@@ -265,11 +309,11 @@ function PullPart({ C, card, btn, students, rooms, currentUser, loadKey, saveKey
         </div>
       ))}
 
-      {cmp.unmatched.length > 0 && (
+      {(onlyDecide ? cmp.unmatched.filter((a) => !a.rec) : cmp.unmatched).length > 0 && (
         <div className="p-4 mb-3" style={card}>
-          <div className="font-black">❓ באלפון ולא נמצאו בישיבוס ({cmp.unmatched.length})</div>
+          <div className="font-black">❓ באלפון ולא נמצאו בישיבוס ({(onlyDecide ? cmp.unmatched.filter((a) => !a.rec) : cmp.unmatched).length})</div>
           <div className="text-xs mb-2" style={{ color: C.steel }}>אולי כתיב שונה או כינוי. אם זה בחור שכבר קיים – בחר אותו, והטלפון יתווסף לו. אחרת אפשר להוסיף כבחור חדש (בלי חדר) או לדלג.</div>
-          {cmp.unmatched.map((a) => {
+          {(onlyDecide ? cmp.unmatched.filter((a) => !a.rec) : cmp.unmatched).map((a) => {
             const v = links[a.i] || "";
             return (
               <div key={a.i} className="p-3 mb-2" style={{ borderRadius: 14, background: C.paper, border: `1px solid ${v ? C.brand : C.kraftDark}` }}>
@@ -277,7 +321,7 @@ function PullPart({ C, card, btn, students, rooms, currentUser, loadKey, saveKey
                 <div className="flex flex-wrap gap-2 mt-2">
                   {a.suggest.map(({ s }) => (
                     <button key={s.id} className="px-2 py-1 text-xs font-bold" style={btn(v === s.id)} onClick={() => setLinks((l) => ({ ...l, [a.i]: v === s.id ? "" : s.id }))}>
-                      זה {s.name}{s.room ? ` (${s.room})` : ""}
+                      {a.rec === s.id ? "💡 " : ""}זה {s.name}{s.room ? ` (${s.room})` : ""}
                     </button>
                   ))}
                   <button className="px-2 py-1 text-xs font-bold" style={btn(v === "new")} onClick={() => setLinks((l) => ({ ...l, [a.i]: v === "new" ? "" : "new" }))}>הוסף כבחור חדש</button>
