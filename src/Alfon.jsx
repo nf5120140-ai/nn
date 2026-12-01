@@ -14,6 +14,7 @@ import * as XLSX from "xlsx";
 const SETTINGS_KEY = "alfon-api-settings";
 const API_LOG_KEY = "alfon-api-log";
 const SYNC_LOG_KEY = "alfon-sync-log";
+const PREFS_KEY = "alfon-sync-prefs";   // { ignoreRooms } – ברירת מחדל: לא לוקחים חדרים מהאלפון
 
 const digits = (p) => {
   let d = String(p || "").replace(/\D/g, "");
@@ -170,8 +171,17 @@ function PullPart({ C, card, btn, students, rooms, currentUser, loadKey, saveKey
   const [links, setLinks] = useState({});    // alfon index -> student id | "new" | ""
   const [confirm, setConfirm] = useState(false);
   const [syncLog, setSyncLog] = useState([]);
+  const [ignoreRooms, setIgnoreRooms] = useState(true);
 
-  useEffect(() => { (async () => { try { const l = await loadKey(SYNC_LOG_KEY, []); setSyncLog(Array.isArray(l) ? l : []); } catch (e) {} })(); }, []); // eslint-disable-line
+  useEffect(() => { (async () => {
+    try { const l = await loadKey(SYNC_LOG_KEY, []); setSyncLog(Array.isArray(l) ? l : []); } catch (e) {}
+    try { const pr = await loadKey(PREFS_KEY, {}); if (pr && pr.ignoreRooms === false) setIgnoreRooms(false); } catch (e) {}
+  })(); }, []); // eslint-disable-line
+  async function toggleIgnoreRooms(v) {
+    setIgnoreRooms(v);
+    if (v) setPick((p) => { const n = { ...p }; Object.keys(n).forEach((k) => { if (k.startsWith("r:")) delete n[k]; }); return n; });
+    try { await saveKey(PREFS_KEY, { ignoreRooms: v }); } catch (e) {}
+  }
 
   async function fetchAlfon() {
     setErr(""); setStep("loading");
@@ -231,7 +241,7 @@ function PullPart({ C, card, btn, students, rooms, currentUser, loadKey, saveKey
         items.push({ id: `p:${s.id}`, kind, s, a, from: s.phone || "", to: a.phone, patch: { phone: a.phone }, warn: !phoneOk(a.phone), rec });
       }
       const myRoom = s.room != null && s.room !== "" ? String(Number(s.room)) : "";
-      if (a.room !== myRoom && (a.room || myRoom)) {
+      if (!ignoreRooms && a.room !== myRoom && (a.room || myRoom)) {
         const can = !a.room || roomNums.has(a.room);
         items.push({ id: `r:${s.id}`, kind: "room", s, a, from: myRoom, to: a.room, patch: can ? { room: a.room ? Number(a.room) : null } : null });
       }
@@ -239,7 +249,7 @@ function PullPart({ C, card, btn, students, rooms, currentUser, loadKey, saveKey
     const missing = students.filter((s) => !used.has(s.id));
     const badPhones = students.filter((s) => s.phone && !phoneOk(s.phone));
     return { pairs, items, unmatched, missing, badPhones };
-  }, [data, students, roomNums]);
+  }, [data, students, roomNums, ignoreRooms]);
 
   const groups = cmp ? [
     ["name", "✏️ השם כתוב אחרת", "הבחור זוהה לפי הטלפון, אבל השם שונה. איזה כתיב נכון?"],
@@ -318,10 +328,14 @@ function PullPart({ C, card, btn, students, rooms, currentUser, loadKey, saveKey
         <div className="text-sm mb-1 font-bold">מה יקרה כשתלחץ "אני מאשר":</div>
         <ul className="text-sm mb-3 pr-4" style={{ listStyle: "disc" }}>
           <li>השרת של ישיבוס יקרא <b>פעם אחת</b> את רשימת הבחורים מהאלפון (AiVR).</li>
-          <li>יילקחו רק: <b>שם, טלפון ומספר חדר</b>. גם אם המפתח מורשה ליותר – זה לא נלקח.</li>
+          <li>יילקחו רק: <b>שם, טלפון{ignoreRooms ? "" : " ומספר חדר"}</b>. גם אם המפתח מורשה ליותר – זה לא נלקח.</li>
           <li>אל האלפון לא נשלח שום מידע מישיבוס, ושום דבר לא משתנה אצלם.</li>
           <li><b>שום דבר לא נשמר אצלך</b> עד שתבחר שינוי ותאשר אותו. אפשר גם לסגור בלי לשנות כלום.</li>
         </ul>
+        <label className="flex items-center gap-2 mb-3 text-sm font-bold">
+          <input type="checkbox" checked={ignoreRooms} onChange={(e) => toggleIgnoreRooms(e.target.checked)} />
+          לא לקחת מספרי חדרים מהאלפון (החדרים נקבעים רק בישיבוס)
+        </label>
         {err && <div className="p-3 mb-3 text-sm font-bold" style={{ borderRadius: 12, background: "#FDECEC", color: "#9C0006" }}>{err}</div>}
         <button className="w-full py-3 font-bold" style={btn(true)} disabled={step === "loading"} onClick={fetchAlfon}>
           {step === "loading" ? "קורא מהאלפון..." : "אני מאשר – בדוק מול האלפון"}
@@ -378,6 +392,10 @@ function PullPart({ C, card, btn, students, rooms, currentUser, loadKey, saveKey
           </div>
         )}
         <label className="flex items-center gap-2 mt-3 text-sm font-bold">
+          <input type="checkbox" checked={ignoreRooms} onChange={(e) => toggleIgnoreRooms(e.target.checked)} />
+          לא לקחת מספרי חדרים מהאלפון
+        </label>
+        <label className="flex items-center gap-2 mt-2 text-sm font-bold">
           <input type="checkbox" checked={onlyDecide} onChange={(e) => setOnlyDecide(e.target.checked)} />
           הצג רק מה שצריך את ההחלטה שלך ({decide})
         </label>
