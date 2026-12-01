@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from "react";
+import * as XLSX from "xlsx";
 
 /* ============================================================
    ניהול חדרים ← 🔗 אלפון (למנהלים בלבד)
@@ -68,6 +69,92 @@ export default function AlfonView({ C, card, input, btn, students, rooms, curren
       {part === "pull"
         ? <PullPart {...{ C, card, btn, students, rooms, currentUser, loadKey, saveKey, mutateStudents, run, busy, toast }} />
         : <ApiPart {...{ C, card, input, btn, students, rooms, currentUser, loadKey, saveKey, toast }} />}
+    </div>
+  );
+}
+
+/* ============================================================
+   ייבוא טלפונים מקובץ (שם בישיבוס + חדר + טלפון)
+   מעדכן רק את שדה הטלפון, ורק לבחורים שאין להם טלפון. שמות וחדרים לא משתנים.
+   ============================================================ */
+function PhoneImport({ C, card, btn, students, currentUser, loadKey, saveKey, mutateStudents, run, busy, toast }) {
+  const [plan, setPlan] = useState(null);
+  async function onFile(e) {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const wb = XLSX.read(await file.arrayBuffer(), { type: "array" });
+      const rows = [];
+      wb.SheetNames.forEach((sn) => {
+        const data = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, raw: false });
+        const h = (data[0] || []).map((x) => String(x || ""));
+        const ni = h.findIndex((x) => x.includes("שם") && x.includes("ישיבוס")) >= 0 ? h.findIndex((x) => x.includes("שם") && x.includes("ישיבוס")) : h.findIndex((x) => x.includes("שם"));
+        const ri = h.findIndex((x) => x.includes("חדר") && x.includes("ישיבוס")) >= 0 ? h.findIndex((x) => x.includes("חדר") && x.includes("ישיבוס")) : h.findIndex((x) => x.includes("חדר"));
+        const pi = h.findIndex((x) => x.includes("טלפון"));
+        if (ni < 0 || pi < 0) return;
+        data.slice(1).forEach((r) => { const name = String(r[ni] || "").trim(); const phone = digits(r[pi]); if (name && phone) rows.push({ name, room: ri >= 0 ? String(r[ri] || "").replace(/\D/g, "") : "", phone }); });
+      });
+      if (!rows.length) { toast("לא נמצאו בקובץ עמודות שם וטלפון"); return; }
+      const upd = [], has = [], miss = [], amb = [];
+      const seen = new Set();
+      rows.forEach((r) => {
+        let c = students.filter((s) => nk(s.name) === nk(r.name));
+        if (c.length > 1 && r.room) c = c.filter((s) => String(Number(s.room) || "") === r.room);
+        if (c.length !== 1) { (c.length ? amb : miss).push(r); return; }
+        const s = c[0];
+        if (seen.has(s.id)) { amb.push(r); return; }
+        seen.add(s.id);
+        if (digits(s.phone).length >= 9) has.push(r); else upd.push({ id: s.id, phone: r.phone, name: s.name });
+      });
+      setPlan({ file: file.name, total: rows.length, upd, has, miss, amb });
+    } catch (err) { toast("לא ניתן לקרוא את הקובץ"); }
+  }
+  function apply() {
+    const p = plan; setPlan(null);
+    run(async () => {
+      const now = Date.now();
+      const by = currentUser?.name || currentUser?.display_name || "מנהל";
+      const map = new Map(p.upd.map((u) => [u.id, u.phone]));
+      let n = 0;
+      await mutateStudents((list) => list.map((s) => {
+        if (!map.has(s.id) || digits(s.phone).length >= 9) return s;
+        n++;
+        return { ...s, phone: map.get(s.id), updatedAt: now, alfon: { at: now, by, fields: ["phone"] } };
+      }));
+      try { const l = (await loadKey(SYNC_LOG_KEY, [])) || []; await saveKey(SYNC_LOG_KEY, [{ at: now, by, fetched: p.total, applied: { names: 0, phones: n, rooms: 0, added: 0 }, file: p.file }, ...l].slice(0, 50)); } catch (e) {}
+      toast(`נוספו ${n} טלפונים`);
+    });
+  }
+  return (
+    <div className="p-4 mb-3" style={card}>
+      <div className="font-black mb-1">📞 ייבוא טלפונים מקובץ</div>
+      <div className="text-xs mb-2" style={{ color: C.steel }}>קובץ אקסל עם עמודות "שם בישיבוס", "חדר בישיבוס" ו"טלפון". רק בחורים בלי טלפון יקבלו טלפון. שמות וחדרים לא משתנים.</div>
+      <label className="block w-full py-2 text-sm font-bold text-center cursor-pointer" style={btn(false)}>
+        בחר קובץ<input type="file" accept=".xlsx,.xls,.csv" className="hidden" onChange={onFile} disabled={busy} />
+      </label>
+      {plan && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3" style={{ background: "rgba(10,15,30,0.45)" }} onClick={() => setPlan(null)}>
+          <div className="w-full max-w-md p-5 wh-body" dir="rtl" style={{ ...card, color: C.ink, maxHeight: "90vh", overflowY: "auto" }} onClick={(e) => e.stopPropagation()}>
+            <div className="wh-display font-black text-lg mb-2">ייבוא טלפונים מ"{plan.file}"</div>
+            <ul className="text-sm mb-3 pr-4" style={{ listStyle: "disc" }}>
+              <li><b>{plan.upd.length}</b> בחורים יקבלו טלפון</li>
+              {plan.has.length > 0 && <li>{plan.has.length} כבר יש להם טלפון – לא ישתנו</li>}
+              {plan.miss.length > 0 && <li>{plan.miss.length} לא נמצאו בישיבוס – ידולגו</li>}
+              {plan.amb.length > 0 && <li>{plan.amb.length} לא חד-משמעיים – ידולגו</li>}
+            </ul>
+            {(plan.miss.length + plan.amb.length) > 0 && (
+              <details className="text-xs mb-3"><summary className="cursor-pointer font-bold">מי ידולג</summary>
+                {[...plan.miss, ...plan.amb].map((r, i) => <div key={i}>{r.name}{r.room ? ` (${r.room})` : ""}</div>)}
+              </details>
+            )}
+            <div className="flex gap-2">
+              <button className="flex-1 py-3 font-bold" style={btn(false)} onClick={() => setPlan(null)}>ביטול</button>
+              <button className="flex-1 py-3 font-bold" style={btn(true)} disabled={!plan.upd.length} onClick={apply}>כן, להוסיף {plan.upd.length} טלפונים</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -224,6 +311,8 @@ function PullPart({ C, card, btn, students, rooms, currentUser, loadKey, saveKey
   /* ---------- מסך ההסכמה ---------- */
   if (step !== "review") {
     return (
+      <div>
+      <PhoneImport {...{ C, card, btn, students, currentUser, loadKey, saveKey, mutateStudents, run, busy, toast }} />
       <div className="p-4" style={card}>
         <div className="wh-display font-black text-lg mb-2">בדיקה מול האלפון</div>
         <div className="text-sm mb-1 font-bold">מה יקרה כשתלחץ "אני מאשר":</div>
@@ -245,6 +334,7 @@ function PullPart({ C, card, btn, students, rooms, currentUser, loadKey, saveKey
             ))}
           </div>
         )}
+      </div>
       </div>
     );
   }
