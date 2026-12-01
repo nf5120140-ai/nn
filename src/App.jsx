@@ -2019,14 +2019,37 @@ function menuDayIso(weekIso, idx) {
   return isoLocalDate(d);
 }
 
-/* Small input for typing a one-time dish into a menu cell. */
-function OnceDishInput({ current, onAdd }) {
+/* Key of a menu cell, used to attach an order reminder to a one-time dish in it. */
+function onceCellKey(weekIso, dayKey, slotKey, dtId) {
+  return `${weekIso}|${dayKey}|${slotKey}|${dtId}`;
+}
+
+/* Small input for typing a one-time dish into a menu cell, with an optional
+   "remind me to buy it" reminder (counted in work days, like regular dishes). */
+function OnceDishInput({ current, currentRem, onAdd }) {
   const [val, setVal] = useState("");
   const [open, setOpen] = useState(false);
+  const [withRem, setWithRem] = useState(false);
+  const [lead, setLead] = useState("1");
+  const [time, setTime] = useState("10:00");
+  const [what, setWhat] = useState("");
+  const [workDays, setWorkDays] = useState(true);
+  function start() {
+    setVal(current || "");
+    setWithRem(!!currentRem);
+    setLead(String(currentRem?.leadDays || 1));
+    setTime(currentRem?.time || "10:00");
+    setWhat(currentRem?.what || "");
+    setWorkDays(currentRem ? currentRem.workDays !== false : true);
+    setOpen(true);
+  }
   async function add() {
     const n = val.trim();
     if (!n) return;
-    await onAdd(n);
+    const rem = withRem
+      ? { mode: "lead", leadDays: Math.max(1, Math.min(14, parseInt(lead, 10) || 1)), time: time || "10:00", what: what.trim(), workDays }
+      : null;
+    await onAdd(n, rem);
     setVal("");
     setOpen(false);
   }
@@ -2034,30 +2057,55 @@ function OnceDishInput({ current, onAdd }) {
     return (
       <button
         type="button"
-        onClick={() => { setVal(current || ""); setOpen(true); }}
+        onClick={start}
         className="w-full p-2 rounded-2xl text-sm font-bold text-right"
         style={{ background: C.paper, color: C.ink, border: `1.5px dashed ${C.kraftDark}` }}
       >
-        ✏️ {current ? `מנה חד פעמית: ${current} (לשינוי)` : "מנה חד פעמית (לא נשמרת ברשימת המנות)"}
+        ✏️ {current
+          ? `מנה חד פעמית: ${current}${currentRem ? ` · 🔔 ${(currentRem.what || "").trim() || current} ${orderReminderWhenLabel(currentRem)} ${currentRem.time || ""}` : ""} (לשינוי)`
+          : "מנה חד פעמית (לא נשמרת ברשימת המנות)"}
       </button>
     );
   }
   return (
     <div className="p-2 rounded-2xl flex flex-col gap-2" style={{ background: C.paper, border: `1.5px solid ${C.sage}` }}>
+      <input
+        autoFocus
+        value={val}
+        onChange={(e) => setVal(e.target.value)}
+        placeholder="שם המנה, למשל: דג סלמון"
+        className="w-full p-2 rounded-xl border text-sm"
+        style={{ borderColor: C.kraftDark }}
+      />
+      <label className="flex items-center gap-2 text-sm font-bold" style={{ color: C.ink }}>
+        <input type="checkbox" checked={withRem} onChange={(e) => setWithRem(e.target.checked)} />
+        🔔 ליצור תזכורת לקנות
+      </label>
+      {withRem && (
+        <div className="flex flex-col gap-2 p-2 rounded-xl" style={{ background: C.kraft }}>
+          <input
+            value={what}
+            onChange={(e) => setWhat(e.target.value)}
+            placeholder={`מה לקנות (ריק = ${val.trim() || "שם המנה"})`}
+            className="w-full p-2 rounded-xl border text-sm"
+            style={{ borderColor: C.kraftDark }}
+          />
+          <div className="flex gap-2 items-center text-sm flex-wrap" style={{ color: C.ink }}>
+            <input type="number" inputMode="numeric" min="1" max="14" value={lead} onChange={(e) => setLead(e.target.value)} className="w-14 p-2 rounded-xl border text-center" style={{ borderColor: C.kraftDark }} />
+            <span>ימים לפני, בשעה</span>
+            <input type="time" value={time} onChange={(e) => setTime(e.target.value)} className="w-24 p-2 rounded-xl border" style={{ borderColor: C.kraftDark }} />
+          </div>
+          <label className="flex items-center gap-2 text-xs" style={{ color: C.ink }}>
+            <input type="checkbox" checked={workDays} onChange={(e) => setWorkDays(e.target.checked)} />
+            לספור ימי עבודה בלבד (ראשון–חמישי)
+          </label>
+        </div>
+      )}
       <div className="flex gap-2">
-        <input
-          autoFocus
-          value={val}
-          onChange={(e) => setVal(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter") add(); }}
-          placeholder="למשל: דג סלמון"
-          className="flex-1 p-2 rounded-xl border text-sm"
-          style={{ borderColor: C.kraftDark }}
-        />
-        <button type="button" onClick={add} className="px-4 rounded-xl font-bold text-sm" style={{ background: C.sage, color: "#fff" }}>הוסף</button>
+        <button type="button" onClick={add} className="flex-1 py-2 rounded-xl font-bold text-sm" style={{ background: C.sage, color: "#fff" }}>{current ? "שמור" : "הוסף"}</button>
         <button type="button" onClick={() => setOpen(false)} className="px-3 rounded-xl font-bold text-sm" style={{ background: C.kraft, color: C.ink }}>ביטול</button>
       </div>
-      <p className="text-xs" style={{ color: C.steel }}>המנה תופיע רק בשבוע הזה ולא תתווסף לרשימת המנות בהגדרות.</p>
+      <p className="text-xs" style={{ color: C.steel }}>המנה תופיע רק בשבוע הזה ולא תתווסף לרשימת המנות בהגדרות.{withRem ? " התזכורת תופיע בהזמנות ← תזכורות ותקפוץ בשעה שקבעת." : ""}</p>
     </div>
   );
 }
@@ -2351,7 +2399,7 @@ function LostDishTypesRepair({ dishTypes, persistDishTypes, menuItems, weeklyMen
   );
 }
 
-function WeeklyMenuGrid({ weeklyMenu, setWeekSlot, menuItems, dishTypes, persistDishTypes, slotKey, slotLabel, weekStart, onSaveDishReminder, dayNotes, onEditDayNote }) {
+function WeeklyMenuGrid({ weeklyMenu, setWeekSlot, menuItems, dishTypes, persistDishTypes, slotKey, slotLabel, weekStart, onSaveDishReminder, dayNotes, onEditDayNote, onceReminders, onSaveOnceReminder }) {
   const [cell, setCell] = useState(null); // { dayKey, dayLabel, dishTypeId, dishTypeName }
   const [newRowName, setNewRowName] = useState("");
   const [addingRow, setAddingRow] = useState(false);
@@ -2591,8 +2639,10 @@ function WeeklyMenuGrid({ weeklyMenu, setWeekSlot, menuItems, dishTypes, persist
                 <div className="mb-3">
                   <OnceDishInput
                     current={cur && cur.oneTime ? cur.name : ""}
-                    onAdd={async (name) => {
+                    currentRem={cur && cur.oneTime ? (onceReminders || {})[onceCellKey(weekStart, cell.dayKey, slotKey, cell.dishTypeId)] || null : null}
+                    onAdd={async (name, rem) => {
                       await setWeekSlot(cell.dayKey, slotKey, cell.dishTypeId, makeOnceDishId(weekStart, name));
+                      if (onSaveOnceReminder) await onSaveOnceReminder(onceCellKey(weekStart, cell.dayKey, slotKey, cell.dishTypeId), rem);
                       setCell(null);
                     }}
                   />
@@ -7769,7 +7819,7 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
     remSyncBusy.current = true;
     try {
       const wk = targetWeekStart;
-      const desired = computeMenuOrderReminders(weeklyMenu, menuItems, wk);
+      const desired = computeMenuOrderReminders(weeklyMenu, menuItems, wk, (settings && settings.onceDishReminders) || {});
       const desiredMap = new Map(desired.map((d) => [d.autoKey, d]));
       const now = Date.now();
       let base = tasks || [];
@@ -7827,6 +7877,7 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
   const menuRemSig = JSON.stringify([
     weeklyMenu || {},
     (menuItems || []).filter((m) => dishOrderReminderOf(m)).map((m) => [m.id, m.name, m.orderReminder]),
+    (settings && settings.onceDishReminders) || {},
   ]);
   const menuRemSigRef = useRef(null);
   useEffect(() => {
@@ -8074,6 +8125,19 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
     if (t) next[iso] = t; else delete next[iso];
     await persistSettings({ ...settings, menuDayNotes: next });
     showToast(t ? "ההערה נשמרה ✓" : "ההערה הוסרה");
+  }
+  // Order reminders attached to one-time dishes, keyed by menu cell (see onceCellKey).
+  const onceDishReminders = (settings && settings.onceDishReminders) || {};
+  async function saveOnceDishReminder(cellKey, rem) {
+    const cutoff = new Date();
+    cutoff.setDate(cutoff.getDate() - 14);
+    const cutoffIso = isoLocalDate(cutoff);
+    const next = {};
+    Object.entries(onceDishReminders).forEach(([k, v]) => { if (k.split("|")[0] >= cutoffIso && v) next[k] = v; });
+    if (rem) next[cellKey] = rem; else delete next[cellKey];
+    if (!rem && !onceDishReminders[cellKey]) return;
+    await persistSettings({ ...settings, onceDishReminders: next });
+    if (rem) showToast("נוספה תזכורת לקנות ✓");
   }
   function dayNoteFor(idx) {
     return menuDayNotes[menuDayIso(targetWeekStart, idx)] || "";
@@ -9694,7 +9758,7 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
                     <div key={t.id} className="flex justify-between items-center text-sm p-2 rounded-xl" style={{ background: t.followUpAt && t.followUpAt <= Date.now() ? "rgba(231,76,60,0.12)" : C.paper, border: `1px solid ${t.followUpAt && t.followUpAt <= Date.now() ? C.stamp : C.kraftDark}` }}>
                       <span style={{ color: C.ink }}>
                         {t.title.replace(/^🛒 (להזמין: )?/, "")}
-                        {t.followUpAt ? <span style={{ color: C.steel }}> · {new Date(t.followUpAt).toLocaleDateString("he-IL", { day: "numeric", month: "numeric" })} {new Date(t.followUpAt).toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" })}</span> : null}
+                        {t.followUpAt ? <span style={{ color: C.steel }}> · {new Date(t.followUpAt).toLocaleDateString("he-IL", { weekday: "long", day: "numeric", month: "numeric" })} · {new Date(t.followUpAt).toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" })}</span> : null}
                       </span>
                       <span className="flex gap-1">
                         {t.followUpAt && t.followUpAt <= Date.now() && (
@@ -10311,6 +10375,8 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
                     onSaveDishReminder={saveDishReminder}
                     dayNotes={menuDayNotes}
                     onEditDayNote={openDayNoteEditor}
+                    onceReminders={onceDishReminders}
+                    onSaveOnceReminder={saveOnceDishReminder}
                   />
                 ))}
               </>
@@ -10426,7 +10492,11 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
                     const onceInput = (
                       <OnceDishInput
                         current={curOnce && curOnce.oneTime ? curOnce.name : ""}
-                        onAdd={(name) => setWeekSlot(openPicker.dayKey, openPicker.slotKey, dt.id, makeOnceDishId(targetWeekStart, name))}
+                        currentRem={curOnce && curOnce.oneTime ? onceDishReminders[onceCellKey(targetWeekStart, openPicker.dayKey, openPicker.slotKey, dt.id)] || null : null}
+                        onAdd={async (name, rem) => {
+                          await setWeekSlot(openPicker.dayKey, openPicker.slotKey, dt.id, makeOnceDishId(targetWeekStart, name));
+                          await saveOnceDishReminder(onceCellKey(targetWeekStart, openPicker.dayKey, openPicker.slotKey, dt.id), rem);
+                        }}
                       />
                     );
                     return (
@@ -10784,7 +10854,7 @@ function leadDaysLabel(n, workDays) {
   if (k === 2) return `יומיים לפני${suffix}`;
   return `${k} ימים לפני${suffix}`;
 }
-function computeMenuOrderReminders(weeklyMenu, menuItems, weekStartIsoStr) {
+function computeMenuOrderReminders(weeklyMenu, menuItems, weekStartIsoStr, onceReminders) {
   const byId = new Map((menuItems || []).map((m) => [m.id, m]));
   const slotLabel = Object.fromEntries(MEAL_SLOTS.map(([k, l]) => [k, l]));
   const acc = new Map(); // key -> { item, rem, dayIdx, dayKey, dayLabel, slots: [] }
@@ -10792,10 +10862,16 @@ function computeMenuOrderReminders(weeklyMenu, menuItems, weekStartIsoStr) {
     const day = (weeklyMenu || {})[dayKey] || {};
     MEAL_SLOTS.forEach(([slotKey]) => {
       const sel = day[slotKey] || {};
-      Object.values(sel).forEach((itemId) => {
-        const item = itemId && byId.get(itemId);
-        const rem = dishOrderReminderOf(item);
-        if (!rem) return;
+      Object.entries(sel).forEach(([dtId, itemId]) => {
+        let item = itemId && byId.get(itemId);
+        let rem = dishOrderReminderOf(item);
+        const once = parseOnceDishId(itemId);
+        if (once && once.week === weekStartIsoStr) {
+          // one-time dish typed into this cell, with its own "buy it" reminder
+          item = { id: itemId, name: once.name };
+          rem = dishOrderReminderOf({ orderReminder: (onceReminders || {})[onceCellKey(weekStartIsoStr, dayKey, slotKey, dtId)] });
+        }
+        if (!item || !rem) return;
         const key = `${weekStartIsoStr}|${dayKey}|${item.id}`;
         if (!acc.has(key)) acc.set(key, { item, rem, dayIdx, dayKey, dayLabel, slots: [] });
         const e = acc.get(key);
