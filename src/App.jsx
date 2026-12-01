@@ -5013,6 +5013,21 @@ function App() {
   const [chatUnread, setChatUnread] = useState(0);         // unread chat count, shown on the header chat button
   const [repairShopping, setRepairShopping] = useState([]); // shopping list for repairs (חסר מוצר מתוך משימה)
   const [showShopping, setShowShopping] = useState(false);
+  // One-time "what's new" popup about reporting a missing product (shown once per user per device).
+  const WHATSNEW_KEY = "whatsnew-missing-item-v1";
+  const [whatsNewSeen, setWhatsNewSeen] = useState(() => {
+    try { return !!localStorage.getItem(WHATSNEW_KEY); } catch (e) { return true; }
+  });
+  const [missingHint, setMissingHint] = useState(0); // >0 → task cards pulse the 🛒 חסר מוצר button
+  function closeWhatsNew(goToTasks) {
+    try { localStorage.setItem(WHATSNEW_KEY, String(Date.now())); } catch (e) {}
+    setWhatsNewSeen(true);
+    if (goToTasks) {
+      setTab("tasks");
+      setMissingHint(Date.now());
+      setTimeout(() => setMissingHint(0), 12000);
+    }
+  }
 
   // When a push notification is tapped, the app opens with the target in the URL.
   // Read it once on startup, navigate to the right screen, then clean the URL.
@@ -6441,9 +6456,45 @@ function App() {
   return (
     <div data-app-main="1" className="min-h-screen flex flex-col wh-body" style={{ background: C.paper, position: "relative" }} dir="rtl">
       <style>{FONTS}</style>
+      <style>{`@keyframes whatsnewPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.08)}} .whatsnew-pulse{animation:whatsnewPulse 1.2s ease-in-out infinite;display:inline-block}`}</style>
       {pinModal}
       <ImageLightbox />
       {orderPopup}
+      {loaded && currentUser && !whatsNewSeen && !orderPopup && (
+        <div className="fixed inset-0 flex items-center justify-center p-4" style={{ background: "rgba(35,31,61,0.6)", zIndex: 8900 }} dir="rtl">
+          <div className="w-full wh-body" style={{ maxWidth: 420, background: C.paper, borderRadius: 24, padding: 20, boxShadow: "0 12px 40px rgba(0,0,0,0.3)", maxHeight: "90vh", overflowY: "auto" }}>
+            <div className="text-xs font-bold mb-1" style={{ color: C.accent }}>✨ חדש באפליקציה</div>
+            <div className="wh-display font-black text-xl mb-2" style={{ color: C.ink }}>🛒 דיווח על מוצר חסר</div>
+            <p className="text-sm mb-3" style={{ color: C.ink }}>
+              באמצע תיקון וחסר משהו? מעכשיו מדווחים ישר מהמשימה — וזה מגיע מיד לרשימת הקניות של האחראי.
+            </p>
+
+            <div className="text-xs font-bold mb-1" style={{ color: C.steel }}>איפה מדווחים:</div>
+            <div className="p-3 rounded-2xl mb-3" style={{ background: C.kraft, border: `1px solid ${C.kraftDark}` }}>
+              <div className="font-bold text-sm mb-2" style={{ color: C.ink }}>🚰 ברז דולף — חדר 12</div>
+              <div className="flex gap-2 flex-wrap">
+                <span className="px-3 py-1 rounded-2xl text-xs font-bold" style={{ background: C.sage, color: "#fff", opacity: 0.5 }}>סמן כסגור</span>
+                <span className="px-3 py-1 rounded-2xl text-xs font-bold" style={{ background: C.brand, color: "#fff", opacity: 0.5 }}>👤 העבר לעובד</span>
+                <span className="px-3 py-1 rounded-2xl text-xs font-bold whatsnew-pulse" style={{ background: C.mustard, color: C.ink, outline: `3px solid ${C.stamp}`, outlineOffset: 2 }}>🛒 חסר מוצר</span>
+              </div>
+            </div>
+
+            <ol className="text-sm mb-4 flex flex-col gap-1" style={{ color: C.ink, paddingInlineStart: 18, listStyle: "decimal" }}>
+              <li>נכנסים ל<b>משימות</b>.</li>
+              <li>בכרטיס המשימה לוחצים <b>🛒 חסר מוצר</b>.</li>
+              <li>כותבים מה חסר, כמות ופירוט — ולוחצים <b>שלח</b>.</li>
+            </ol>
+            <p className="text-xs mb-4" style={{ color: C.steel }}>
+              את כל הרשימה רואים בכפתור 🛒 שלמעלה, ליד ההתראות. אפשר גם להוסיף משם מוצר בלי משימה.
+            </p>
+
+            <div className="flex flex-col gap-2">
+              <button onClick={() => closeWhatsNew(true)} className="w-full py-3 rounded-2xl font-bold" style={{ background: C.brand, color: "#fff" }}>📋 תראה לי במשימות</button>
+              <button onClick={() => closeWhatsNew(false)} className="w-full py-2 rounded-2xl text-sm font-bold" style={{ background: C.kraft, color: C.ink }}>הבנתי</button>
+            </div>
+          </div>
+        </div>
+      )}
       <div
         style={{
           position: "fixed",
@@ -6723,6 +6774,7 @@ function App() {
             onSharedConsumed={() => setSharedFiles(null)}
             onReportMissing={addRepairShoppingItem}
             products={products}
+            missingHint={missingHint}
           />
         )}
         {tab === "map" && (
@@ -12058,7 +12110,7 @@ function MapTab({ mapRooms, persistMapRooms, deleteMapRoomById, tasks, persistTa
   );
 }
 
-function TasksTab({ tasks, persistTasks, deleteTasksById, users, currentUser, showToast, notifyUser, locations, taskCategories, focusTaskId, onFocusConsumed, newTaskSignal, sharedFiles, onSharedConsumed, onReportMissing, products }) {
+function TasksTab({ tasks, persistTasks, deleteTasksById, users, currentUser, showToast, notifyUser, locations, taskCategories, focusTaskId, onFocusConsumed, newTaskSignal, sharedFiles, onSharedConsumed, onReportMissing, products, missingHint }) {
   const [showNew, setShowNew] = useState(false);
   useEffect(() => {
     // Opened via the header "add task" button or the home-screen shortcut.
@@ -12669,8 +12721,8 @@ function TasksTab({ tasks, persistTasks, deleteTasksById, users, currentUser, sh
                 {onReportMissing && t.status !== "done" && (
                   <button
                     onClick={() => setMissingTask(t)}
-                    className="px-3 py-1 rounded-2xl text-sm font-bold"
-                    style={{ background: C.mustard, color: C.ink }}
+                    className={`px-3 py-1 rounded-2xl text-sm font-bold${missingHint ? " whatsnew-pulse" : ""}`}
+                    style={{ background: C.mustard, color: C.ink, ...(missingHint ? { outline: `3px solid ${C.stamp}`, outlineOffset: 2 } : {}) }}
                   >
                     🛒 חסר מוצר
                   </button>
