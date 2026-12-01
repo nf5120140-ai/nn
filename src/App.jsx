@@ -1984,6 +1984,81 @@ function SplashScreen() {
    one column per day. Tap a cell to pick the dish. */
 // Dish-type rows can optionally belong to a specific meal (slot). Rows with no slot
 // are legacy/shared and appear in every meal, so old menus keep working unchanged.
+/* ---------- One-time dishes + day notes in the weekly menu ----------
+   A one-time dish ("סלמון" just this week) is typed straight into a menu cell and is
+   NOT added to the dish list. It's stored in the cell as "once:<weekStartIso>:<name>"
+   and is shown only for that week, so it disappears on its own the week after. */
+const ONCE_DISH_PREFIX = "once:";
+function makeOnceDishId(weekIso, name) {
+  return `${ONCE_DISH_PREFIX}${weekIso || ""}:${String(name || "").trim()}`;
+}
+function parseOnceDishId(id) {
+  if (typeof id !== "string" || !id.startsWith(ONCE_DISH_PREFIX)) return null;
+  const rest = id.slice(ONCE_DISH_PREFIX.length);
+  const i = rest.indexOf(":");
+  if (i < 0) return null;
+  return { week: rest.slice(0, i), name: rest.slice(i + 1) };
+}
+/** The dish shown in a menu cell: a regular menu item, a one-time dish of this week, or null. */
+function resolveMenuCell(id, menuItems, weekIso) {
+  if (!id) return null;
+  const once = parseOnceDishId(id);
+  if (once) {
+    if (!once.name || (weekIso && once.week && once.week !== weekIso)) return null;
+    return { id, name: once.name, oneTime: true, ingredients: [] };
+  }
+  return (menuItems || []).find((m) => m.id === id) || null;
+}
+/** ISO date of the day at index idx (0 = Sunday) of the week starting weekIso. */
+function menuDayIso(weekIso, idx) {
+  const d = parseIsoLocal(weekIso || weekStartIso());
+  d.setDate(d.getDate() + idx);
+  return isoLocalDate(d);
+}
+
+/* Small input for typing a one-time dish into a menu cell. */
+function OnceDishInput({ current, onAdd }) {
+  const [val, setVal] = useState("");
+  const [open, setOpen] = useState(false);
+  async function add() {
+    const n = val.trim();
+    if (!n) return;
+    await onAdd(n);
+    setVal("");
+    setOpen(false);
+  }
+  if (!open) {
+    return (
+      <button
+        type="button"
+        onClick={() => { setVal(current || ""); setOpen(true); }}
+        className="w-full p-2 rounded-2xl text-sm font-bold text-right"
+        style={{ background: C.paper, color: C.ink, border: `1.5px dashed ${C.kraftDark}` }}
+      >
+        ✏️ {current ? `מנה חד פעמית: ${current} (לשינוי)` : "מנה חד פעמית (לא נשמרת ברשימת המנות)"}
+      </button>
+    );
+  }
+  return (
+    <div className="p-2 rounded-2xl flex flex-col gap-2" style={{ background: C.paper, border: `1.5px solid ${C.sage}` }}>
+      <div className="flex gap-2">
+        <input
+          autoFocus
+          value={val}
+          onChange={(e) => setVal(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter") add(); }}
+          placeholder="למשל: דג סלמון"
+          className="flex-1 p-2 rounded-xl border text-sm"
+          style={{ borderColor: C.kraftDark }}
+        />
+        <button type="button" onClick={add} className="px-4 rounded-xl font-bold text-sm" style={{ background: C.sage, color: "#fff" }}>הוסף</button>
+        <button type="button" onClick={() => setOpen(false)} className="px-3 rounded-xl font-bold text-sm" style={{ background: C.kraft, color: C.ink }}>ביטול</button>
+      </div>
+      <p className="text-xs" style={{ color: C.steel }}>המנה תופיע רק בשבוע הזה ולא תתווסף לרשימת המנות בהגדרות.</p>
+    </div>
+  );
+}
+
 function dishTypesForSlot(dishTypes, slotKey) {
   return (dishTypes || []).filter((dt) => !dt.slot || dt.slot === slotKey);
 }
@@ -2273,7 +2348,7 @@ function LostDishTypesRepair({ dishTypes, persistDishTypes, menuItems, weeklyMen
   );
 }
 
-function WeeklyMenuGrid({ weeklyMenu, setWeekSlot, menuItems, dishTypes, persistDishTypes, slotKey, slotLabel, weekStart, onSaveDishReminder }) {
+function WeeklyMenuGrid({ weeklyMenu, setWeekSlot, menuItems, dishTypes, persistDishTypes, slotKey, slotLabel, weekStart, onSaveDishReminder, dayNotes, onEditDayNote }) {
   const [cell, setCell] = useState(null); // { dayKey, dayLabel, dishTypeId, dishTypeName }
   const [newRowName, setNewRowName] = useState("");
   const [addingRow, setAddingRow] = useState(false);
@@ -2304,8 +2379,8 @@ function WeeklyMenuGrid({ weeklyMenu, setWeekSlot, menuItems, dishTypes, persist
 
   const nameOf = (dayKey, dtId) => {
     const id = weeklyMenu[dayKey]?.[slotKey]?.[dtId];
-    const m = menuItems.find((x) => x.id === id);
-    return m ? `${m.name}${dishOrderReminderOf(m) ? " 🔔" : ""}` : "";
+    const m = resolveMenuCell(id, menuItems, weekStart);
+    return m ? `${m.name}${m.oneTime ? " ✏️" : ""}${dishOrderReminderOf(m) ? " 🔔" : ""}` : "";
   };
 
   return (
@@ -2331,9 +2406,13 @@ function WeeklyMenuGrid({ weeklyMenu, setWeekSlot, menuItems, dishTypes, persist
                   fontSize: 12,
                 }}
               />
-              {WEEK_DAYS.map(([, label], idx) => (
+              {WEEK_DAYS.map(([, label], idx) => {
+                const note = (dayNotes || {})[menuDayIso(weekStart, idx)] || "";
+                return (
                 <th
                   key={label}
+                  onClick={onEditDayNote ? () => onEditDayNote(idx, label) : undefined}
+                  title={onEditDayNote ? "לחץ להוספת הערה ליום (למשל: מסיבת חנוכה)" : undefined}
                   style={{
                     background: pal.head,
                     color: "#fff",
@@ -2341,12 +2420,22 @@ function WeeklyMenuGrid({ weeklyMenu, setWeekSlot, menuItems, dishTypes, persist
                     border: `1px solid ${C.kraftDark}`,
                     fontSize: 13,
                     whiteSpace: "nowrap",
+                    cursor: onEditDayNote ? "pointer" : "default",
+                    verticalAlign: "top",
                   }}
                 >
                   {label}
                   <div style={{ fontSize: 10, fontWeight: 400, opacity: 0.9 }}>{weekdayDateLabel(idx, weekStart)}</div>
+                  {note ? (
+                    <div style={{ marginTop: 4, background: "#FFF3B0", color: "#14213D", borderRadius: 8, padding: "2px 6px", fontSize: 11, fontWeight: 700, whiteSpace: "normal", maxWidth: 120, marginInline: "auto" }}>
+                      📌 {note}
+                    </div>
+                  ) : onEditDayNote ? (
+                    <div style={{ fontSize: 10, fontWeight: 400, opacity: 0.75, marginTop: 2 }}>+ הערה</div>
+                  ) : null}
                 </th>
-              ))}
+                );
+              })}
             </tr>
           </thead>
           <tbody>
@@ -2493,9 +2582,24 @@ function WeeklyMenuGrid({ weeklyMenu, setWeekSlot, menuItems, dishTypes, persist
               );
             })()}
 
+            {(() => {
+              const cur = resolveMenuCell(weeklyMenu[cell.dayKey]?.[slotKey]?.[cell.dishTypeId], menuItems, weekStart);
+              return (
+                <div className="mb-3">
+                  <OnceDishInput
+                    current={cur && cur.oneTime ? cur.name : ""}
+                    onAdd={async (name) => {
+                      await setWeekSlot(cell.dayKey, slotKey, cell.dishTypeId, makeOnceDishId(weekStart, name));
+                      setCell(null);
+                    }}
+                  />
+                </div>
+              );
+            })()}
+
             {menuItems.filter((m) => m.dishType === cell.dishTypeId).length === 0 ? (
               <p className="text-sm text-center py-6" style={{ color: C.steel }}>
-                אין מנות מסוג "{cell.dishTypeName}". הוסף בניהול ← תפריט.
+                אין מנות מסוג "{cell.dishTypeName}". הוסף בניהול ← תפריט, או הוסף מנה חד פעמית למעלה.
               </p>
             ) : (
               <div className="flex flex-col gap-2">
@@ -7851,6 +7955,28 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
     setSelectedMenuIds((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
   }
 
+  // Free-text notes per calendar date in the menu ("מסיבת חנוכה"), kept in settings.
+  const menuDayNotes = (settings && settings.menuDayNotes) || {};
+  const [dayNoteEdit, setDayNoteEdit] = useState(null); // { iso, label, text }
+  function openDayNoteEditor(idx, label) {
+    const iso = menuDayIso(targetWeekStart, idx);
+    setDayNoteEdit({ iso, label, text: menuDayNotes[iso] || "" });
+  }
+  async function saveDayNote(iso, text) {
+    const cutoff = new Date();
+    cutoff.setDate(cutoff.getDate() - 30);
+    const cutoffIso = isoLocalDate(cutoff);
+    const next = {};
+    Object.entries(menuDayNotes).forEach(([k, v]) => { if (k >= cutoffIso && v) next[k] = v; });
+    const t = String(text || "").trim();
+    if (t) next[iso] = t; else delete next[iso];
+    await persistSettings({ ...settings, menuDayNotes: next });
+    showToast(t ? "ההערה נשמרה ✓" : "ההערה הוסרה");
+  }
+  function dayNoteFor(idx) {
+    return menuDayNotes[menuDayIso(targetWeekStart, idx)] || "";
+  }
+
   async function setWeekSlot(day, slot, dishType, menuItemId) {
     const daySlots = weeklyMenu[day] || {};
     const slotTypes = daySlots[slot] || {};
@@ -7869,7 +7995,7 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
         return Object.values(sel).includes(menuItemId);
       });
       if (otherSlot) {
-        const nm = menuItems.find((m) => m.id === menuItemId)?.name || "המנה";
+        const nm = resolveMenuCell(menuItemId, menuItems, targetWeekStart)?.name || "המנה";
         showToast(`⚠️ "${nm}" כבר מתוכננת היום ב${otherSlot[1]}`);
       }
     }
@@ -9092,7 +9218,7 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
         const slotLines = dishTypesForSlot(dishTypes, slotKey)
           .map((dt) => {
             const id = weeklyMenu[dayKey]?.[slotKey]?.[dt.id];
-            const m = menuItems.find((mi) => mi.id === id);
+            const m = resolveMenuCell(id, menuItems, targetWeekStart);
             return m ? `   ${dt.name}: ${m.name}` : null;
           })
           .filter(Boolean);
@@ -9102,9 +9228,11 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
         }
       });
 
-      if (dayLines.length) {
+      const note = dayNoteFor(idx);
+      if (dayLines.length || note) {
         hasAny = true;
         lines.push(`*${dayLabel} · ${dateStr}*`);
+        if (note) lines.push(`📌 ${note}`);
         lines.push(...dayLines);
         lines.push("");
       }
@@ -9141,6 +9269,7 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
       weeklyMenu,
       menuItems,
       weekStart: targetWeekStart,
+      dayNotes: WEEK_DAYS.map((_, i) => dayNoteFor(i)),
     });
   }
 
@@ -9207,7 +9336,8 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
           const d = parseIsoLocal(targetWeekStart);
           d.setDate(d.getDate() + idx);
           const dateStr = d.toLocaleDateString("he-IL", { day: "numeric", month: "numeric" });
-          return `<th style="background:${pal.head};color:#fff">${label}<div class="date">${dateStr}</div></th>`;
+          const note = dayNoteFor(idx);
+          return `<th style="background:${pal.head};color:#fff">${label}<div class="date">${dateStr}</div>${note ? `<div class="note">📌 ${escapeHtml(note)}</div>` : ""}</th>`;
         })
         .join("");
 
@@ -9217,7 +9347,7 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
           const cells = days
             .map(([dayKey]) => {
               const id = weeklyMenu[dayKey]?.[slotKey]?.[dt.id];
-              const m = menuItems.find((mi) => mi.id === id);
+              const m = resolveMenuCell(id, menuItems, targetWeekStart);
               return `<td style="background:${rowBg}">${m ? escapeHtml(m.name) : ""}</td>`;
             })
             .join("");
@@ -9227,7 +9357,7 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
 
       // Skip a meal slot entirely if nothing was planned for it.
       const anything = days.some(([dayKey]) =>
-        types.some((dt) => weeklyMenu[dayKey]?.[slotKey]?.[dt.id])
+        types.some((dt) => resolveMenuCell(weeklyMenu[dayKey]?.[slotKey]?.[dt.id], menuItems, targetWeekStart))
       );
       if (!anything) return "";
 
@@ -9258,6 +9388,7 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
             th, td { border: 1px solid #444; padding: 8px 6px; text-align: center; font-size: 14px; }
             thead th { color: #fff; font-size: 15px; }
             .date { font-size: 10px; font-weight: normal; opacity: 0.85; }
+            .note { margin-top: 3px; background: #FFF3B0; color: #111; border-radius: 6px; padding: 1px 4px; font-size: 11px; }
             .rowhead { text-align: right; font-weight: bold; width: 110px; }
           </style>
         </head>
@@ -9284,7 +9415,7 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
         dishType: dt.name,
         cells: WEEK_DAYS.map(([dayKey, dayLabel]) => {
           const id = weeklyMenu[dayKey]?.[slotKey]?.[dt.id];
-          const m = menuItems.find((mi) => mi.id === id);
+          const m = resolveMenuCell(id, menuItems, targetWeekStart);
           return { day: dayLabel, name: m ? m.name : "" };
         }),
       })),
@@ -10064,6 +10195,8 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
                     slotLabel={slotLabel}
                     weekStart={targetWeekStart}
                     onSaveDishReminder={saveDishReminder}
+                    dayNotes={menuDayNotes}
+                    onEditDayNote={openDayNoteEditor}
                   />
                 ))}
               </>
@@ -10085,12 +10218,21 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
                       </span>
                     )}
                   </div>
+                  <button
+                    onClick={() => openDayNoteEditor(dayIdx, dayLabel)}
+                    className="w-full text-right text-xs font-bold px-3 py-1.5 rounded-xl mb-2"
+                    style={dayNoteFor(dayIdx)
+                      ? { background: "#FFF3B0", color: C.ink, border: `1px solid ${C.mustard}` }
+                      : { background: C.paper, color: C.steel, border: `1px dashed ${C.kraftDark}` }}
+                  >
+                    {dayNoteFor(dayIdx) ? `📌 ${dayNoteFor(dayIdx)}` : "+ הוסף הערה ליום (למשל: מסיבת חנוכה)"}
+                  </button>
                   <div className="flex flex-col gap-2">
                     {MEAL_SLOTS.map(([slotKey, slotLabel]) => {
                       const slotSelections = weeklyMenu[dayKey]?.[slotKey] || {};
                       const chosenNames = dishTypesForSlot(dishTypes, slotKey).map((dt) => {
                         const id = slotSelections[dt.id];
-                        return id ? menuItems.find((m) => m.id === id)?.name : null;
+                        return resolveMenuCell(id, menuItems, targetWeekStart)?.name || null;
                       }).filter(Boolean);
                       return (
                         <button
@@ -10111,6 +10253,36 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
                 );
               })}
             </div>
+            )}
+
+            {dayNoteEdit && (
+              <div className="fixed inset-0 z-50 flex items-end" style={{ background: "rgba(35,31,61,0.5)" }} onClick={() => setDayNoteEdit(null)}>
+                <div
+                  className="w-full wh-body"
+                  style={{ background: C.paper, borderRadius: "24px 24px 0 0", padding: 16 }}
+                  onClick={(e) => e.stopPropagation()}
+                  dir="rtl"
+                >
+                  <div className="wh-display font-bold mb-1" style={{ color: C.ink }}>📌 הערה ל{dayNoteEdit.label}</div>
+                  <div className="text-xs mb-2" style={{ color: C.steel }}>{parseIsoLocal(dayNoteEdit.iso).toLocaleDateString("he-IL", { day: "numeric", month: "numeric", year: "numeric" })} · תופיע בטבלה, בהדפסה, בתמונה ובוואטסאפ</div>
+                  <input
+                    autoFocus
+                    value={dayNoteEdit.text}
+                    onChange={(e) => setDayNoteEdit({ ...dayNoteEdit, text: e.target.value })}
+                    onKeyDown={async (e) => { if (e.key === "Enter") { await saveDayNote(dayNoteEdit.iso, dayNoteEdit.text); setDayNoteEdit(null); } }}
+                    placeholder="למשל: מסיבת חנוכה"
+                    className="w-full p-3 rounded-2xl border text-sm mb-3"
+                    style={{ borderColor: C.kraftDark }}
+                  />
+                  <div className="flex gap-2">
+                    <button onClick={async () => { await saveDayNote(dayNoteEdit.iso, dayNoteEdit.text); setDayNoteEdit(null); }} className="flex-1 py-2 rounded-2xl text-sm font-bold" style={{ background: C.sage, color: "#fff" }}>שמור</button>
+                    {menuDayNotes[dayNoteEdit.iso] && (
+                      <button onClick={async () => { await saveDayNote(dayNoteEdit.iso, ""); setDayNoteEdit(null); }} className="px-3 py-2 rounded-2xl text-sm font-bold" style={{ background: C.stamp, color: "#fff" }}>מחק</button>
+                    )}
+                    <button onClick={() => setDayNoteEdit(null)} className="px-3 py-2 rounded-2xl text-sm font-bold" style={{ background: C.kraft, color: C.ink }}>ביטול</button>
+                  </div>
+                </div>
+              </div>
             )}
 
             {openPicker && (
@@ -10136,11 +10308,21 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
                   {dishTypesForSlot(dishTypes, openPicker.slotKey).map((dt) => {
                     const options = menuItems.filter((m) => m.dishType === dt.id);
                     const currentId = weeklyMenu[openPicker.dayKey]?.[openPicker.slotKey]?.[dt.id] || "";
+                    const curOnce = resolveMenuCell(currentId, menuItems, targetWeekStart);
+                    const onceInput = (
+                      <OnceDishInput
+                        current={curOnce && curOnce.oneTime ? curOnce.name : ""}
+                        onAdd={(name) => setWeekSlot(openPicker.dayKey, openPicker.slotKey, dt.id, makeOnceDishId(targetWeekStart, name))}
+                      />
+                    );
                     return (
                       <div key={dt.id} className="mb-4">
                         <div className="text-sm font-bold mb-2" style={{ color: C.accent }}>{dt.name}</div>
                         {options.length === 0 ? (
-                          <p className="text-xs" style={{ color: C.steel }}>אין עדיין מנות מהסוג הזה - הוסף במסך ניהול ← תפריט</p>
+                          <div className="flex flex-col gap-2">
+                            <p className="text-xs" style={{ color: C.steel }}>אין עדיין מנות מהסוג הזה - הוסף במסך ניהול ← תפריט, או מנה חד פעמית:</p>
+                            {onceInput}
+                          </div>
                         ) : (
                           <div className="flex flex-col gap-2">
                             <button
@@ -10169,6 +10351,7 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
                                 {dishOrderReminderOf(m) && <span className="text-xs font-normal"> 🔔</span>}
                               </button>
                             ))}
+                            {onceInput}
                             {(() => {
                               const curItem = currentId && menuItems.find((m) => m.id === currentId);
                               return curItem ? <DishOrderReminderEditor key={curItem.id} item={curItem} onSave={(rem) => saveDishReminder(curItem.id, rem)} /> : null;
@@ -10478,13 +10661,14 @@ const ORDER_WEEKDAY_NAMES = ["ראשון", "שני", "שלישי", "רביעי",
 function orderReminderWhenLabel(r) {
   if (!r) return "";
   if (r.mode === "weekday") return `ביום ${ORDER_WEEKDAY_NAMES[Number(r.weekday)] || ""}`;
-  return leadDaysLabel(r.leadDays);
+  return leadDaysLabel(r.leadDays, r.workDays !== false);
 }
-function leadDaysLabel(n) {
+function leadDaysLabel(n, workDays) {
   const k = Number(n) || 0;
-  if (k === 1) return "יום לפני";
-  if (k === 2) return "יומיים לפני";
-  return `${k} ימים לפני`;
+  const suffix = workDays ? " (ימי עבודה)" : "";
+  if (k === 1) return workDays ? "יום עבודה לפני" : "יום לפני";
+  if (k === 2) return `יומיים לפני${suffix}`;
+  return `${k} ימים לפני${suffix}`;
 }
 function computeMenuOrderReminders(weeklyMenu, menuItems, weekStartIsoStr) {
   const byId = new Map((menuItems || []).map((m) => [m.id, m]));
@@ -10513,8 +10697,17 @@ function computeMenuOrderReminders(weeklyMenu, menuItems, weekStartIsoStr) {
       d.setDate(d.getDate() + e.dayIdx - 1);
       const want = Number(e.rem.weekday);
       for (let k = 0; k < 7 && d.getDay() !== want; k++) d.setDate(d.getDate() - 1);
-    } else {
+    } else if (e.rem.workDays === false) {
       d.setDate(d.getDate() + e.dayIdx - Number(e.rem.leadDays));
+    } else {
+      // Count back WORK days only (Sunday–Thursday): a dish on Sunday with "יום לפני"
+      // is reminded on Thursday, since nothing can be ordered on Friday/Shabbat.
+      d.setDate(d.getDate() + e.dayIdx);
+      let left = Number(e.rem.leadDays);
+      while (left > 0) {
+        d.setDate(d.getDate() - 1);
+        if (d.getDay() <= 4) left--;
+      }
     }
     if (d.getDay() === 6) d.setDate(d.getDate() - 1); // never on Shabbat — move to Friday
     const due = combineDateTime(isoLocalDate(d), e.rem.time || "10:00");
@@ -10538,7 +10731,9 @@ function DishOrderReminderEditor({ item, onSave }) {
   const [what, setWhat] = useState("");
   const [mode, setMode] = useState("lead");
   const [weekday, setWeekday] = useState("3");
+  const [workDays, setWorkDays] = useState(true);
   function startEdit() {
+    setWorkDays(cur?.workDays !== false);
     setMode(cur?.mode === "weekday" ? "weekday" : "lead");
     setWeekday(String(cur?.weekday ?? 3));
     setLead(String(cur?.leadDays || 1));
@@ -10552,7 +10747,7 @@ function DishOrderReminderEditor({ item, onSave }) {
       await onSave({ ...base, mode: "weekday", weekday: Math.max(0, Math.min(5, parseInt(weekday, 10) || 0)) });
     } else {
       const n = Math.max(1, Math.min(14, parseInt(lead, 10) || 1));
-      await onSave({ ...base, mode: "lead", leadDays: n });
+      await onSave({ ...base, mode: "lead", leadDays: n, workDays });
     }
     setOpen(false);
   }
@@ -10589,10 +10784,14 @@ function DishOrderReminderEditor({ item, onSave }) {
         ))}
       </div>
       {mode === "lead" ? (
-        <div className="flex gap-2 items-center text-sm" style={{ color: C.ink }}>
+        <div className="flex gap-2 items-center text-sm flex-wrap" style={{ color: C.ink }}>
           <input type="number" inputMode="numeric" min="1" max="14" value={lead} onChange={(e) => setLead(e.target.value)} className="w-14 p-2 rounded-xl border text-center" style={{ borderColor: C.kraftDark }} />
           <span>ימים לפני, בשעה</span>
           <input type="time" value={time} onChange={(e) => setTime(e.target.value)} className="w-24 p-2 rounded-xl border" style={{ borderColor: C.kraftDark }} />
+          <label className="flex items-center gap-2 text-xs w-full" style={{ color: C.ink }}>
+            <input type="checkbox" checked={workDays} onChange={(e) => setWorkDays(e.target.checked)} />
+            לספור ימי עבודה בלבד (ראשון–חמישי)
+          </label>
         </div>
       ) : (
         <div className="flex gap-2 items-center text-sm flex-wrap" style={{ color: C.ink }}>
@@ -10606,7 +10805,9 @@ function DishOrderReminderEditor({ item, onSave }) {
       )}
       <p className="text-xs" style={{ color: C.steel }}>
         {mode === "lead"
-          ? "בכל פעם שהמנה משובצת בתפריט, תישלח התראה כמה ימים לפני. תזכורת שיוצאת בשבת תוקדם ליום שישי."
+          ? (workDays
+            ? "בכל פעם שהמנה משובצת בתפריט, תישלח התראה לפי ימי עבודה (שישי ושבת לא נספרים). למשל: צ'יפס ביום ראשון + יום אחד לפני ← תזכורת ביום חמישי."
+            : "בכל פעם שהמנה משובצת בתפריט, תישלח התראה כמה ימים לפני (ימים קלנדריים). תזכורת שיוצאת בשבת תוקדם ליום שישי.")
           : "בכל פעם שהמנה משובצת בתפריט, תישלח התראה ביום שבחרת שלפני היום שבו מגישים אותה (למשל: שווארמה ביום חמישי + יום קבוע רביעי ← תזכורת ביום רביעי)."}
       </p>
       <div className="flex gap-2">
@@ -12056,12 +12257,14 @@ function TasksTab({ tasks, persistTasks, deleteTasksById, users, currentUser, sh
 /* Renders the weekly menu as a PNG mirroring the print layout (rows = dish types,
    columns = days, right-to-left). Drawn straight onto a canvas so the app needs
    no extra npm dependency - the whole feature stays inside this file. */
-function renderWeeklyMenuPng({ title, subtitle, days, types, slots, weeklyMenu, menuItems, weekStart }) {
+function renderWeeklyMenuPng({ title, subtitle, days, types, slots, weeklyMenu, menuItems, weekStart, dayNotes }) {
   const S = 2;                 // supersample so text stays sharp on phone screens
   const PAD = 30;
   const LABEL_W = 140;
   const COL_W = 155;
-  const HEAD_H = 58;
+  const notes = (dayNotes || []).map((n) => String(n || "").trim());
+  const hasNotes = notes.some(Boolean);
+  const HEAD_H = hasNotes ? 84 : 58;
   const ROW_PAD = 18;
   const LINE_H = 20;
   const TITLE_BLOCK = 84;
@@ -12103,13 +12306,13 @@ function renderWeeklyMenuPng({ title, subtitle, days, types, slots, weeklyMenu, 
   const plan = [];
   slots.forEach(([slotKey, slotLabel]) => {
     const slotTypes = types.filter((dt) => !dt.slot || dt.slot === slotKey);
-    const used = days.some(([dayKey]) => slotTypes.some((dt) => weeklyMenu[dayKey]?.[slotKey]?.[dt.id]));
+    const used = days.some(([dayKey]) => slotTypes.some((dt) => resolveMenuCell(weeklyMenu[dayKey]?.[slotKey]?.[dt.id], menuItems, weekStart)));
     if (!used) return; // skip a meal nobody planned, same as the printout
 
     const rows = slotTypes.map((dt) => {
       const cells = days.map(([dayKey]) => {
         const id = weeklyMenu[dayKey]?.[slotKey]?.[dt.id];
-        const m = menuItems.find((mi) => mi.id === id);
+        const m = resolveMenuCell(id, menuItems, weekStart);
         return m ? wrapText(m.name, COL_W - 14, FONT_CELL) : [];
       });
       const headLines = wrapText(dt.name, LABEL_W - 16, FONT_ROWHEAD);
@@ -12193,11 +12396,23 @@ function renderWeeklyMenuPng({ title, subtitle, days, types, slots, weeklyMenu, 
       const dateStr = d.toLocaleDateString("he-IL", { day: "numeric", month: "numeric" });
       const x = colX(i);
       cellBox(x, y, COL_W, HEAD_H, pal.head);
+      const top = hasNotes ? y + 29 : y + HEAD_H / 2;
       ctx.fillStyle = "#FFFFFF";
       ctx.font = FONT_DAY;
-      ctx.fillText(label, x + COL_W / 2, y + HEAD_H / 2 - 8);
+      ctx.fillText(label, x + COL_W / 2, top - 8);
       ctx.font = FONT_DATE;
-      ctx.fillText(dateStr, x + COL_W / 2, y + HEAD_H / 2 + 12);
+      ctx.fillText(dateStr, x + COL_W / 2, top + 12);
+      if (notes[i]) {
+        ctx.fillStyle = "#FFF3B0";
+        ctx.fillRect(x + 6, y + HEAD_H - 26, COL_W - 12, 20);
+        ctx.fillStyle = "#111111";
+        ctx.font = "bold 12px Arial, sans-serif";
+        let t = notes[i];
+        meas.font = ctx.font;
+        while (t.length > 1 && meas.measureText(t).width > COL_W - 20) t = t.slice(0, -1);
+        if (t !== notes[i]) t = t.slice(0, -1) + "…";
+        ctx.fillText(t, x + COL_W / 2, y + HEAD_H - 16);
+      }
     });
     y += HEAD_H;
 
