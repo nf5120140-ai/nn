@@ -11094,8 +11094,8 @@ function DishOrderReminderEditor({ item, onSave }) {
 /* ---------- Repair shopping list (רשימת קניות לתיקונים) ----------
    Workers report from inside a task that something is missing and has to be bought;
    it lands in one shared list the manager opens from the 🛒 button in the header. */
-function MissingItemReporter({ products, onReport }) {
-  const [open, setOpen] = useState(false);
+function MissingItemReporter({ products, onReport, startOpen, onCancel }) {
+  const [open, setOpen] = useState(!!startOpen);
   const [name, setName] = useState("");
   const [qty, setQty] = useState("");
   const [note, setNote] = useState("");
@@ -11151,7 +11151,7 @@ function MissingItemReporter({ products, onReport }) {
         <button onClick={send} disabled={!name.trim() || busy} className="flex-1 py-2 rounded-xl text-sm font-bold" style={{ background: name.trim() ? C.sage : C.kraft, color: name.trim() ? "#fff" : C.steel }}>
           {busy ? "שולח..." : "שלח לרשימת הקניות"}
         </button>
-        <button onClick={() => setOpen(false)} className="px-3 py-2 rounded-xl text-sm font-bold" style={{ background: C.kraft, color: C.ink }}>ביטול</button>
+        <button onClick={() => { setOpen(false); if (onCancel) onCancel(); }} className="px-3 py-2 rounded-xl text-sm font-bold" style={{ background: C.kraft, color: C.ink }}>ביטול</button>
       </div>
     </div>
   );
@@ -11262,7 +11262,7 @@ function RepairShoppingScreen({ list, update, addItem, products, currentUser, is
   );
 }
 
-function TaskDetail({ task, users, currentUser, onSave, onClose, catById, notifyUser, onAddComment, onReportMissing, products }) {
+function TaskDetail({ task, users, currentUser, onSave, onClose, catById, notifyUser, onAddComment }) {
   const [comment, setComment] = useState("");
   const [customDate, setCustomDate] = useState("");
   const [customTime, setCustomTime] = useState("09:00");
@@ -11450,24 +11450,6 @@ function TaskDetail({ task, users, currentUser, onSave, onClose, catById, notify
               📷 תמונה בבקשה
             </button>
           </div>
-        )}
-        {onReportMissing && (
-          <MissingItemReporter
-            products={products}
-            onReport={async (it) => {
-              const entry = await onReportMissing({ ...it, taskId: task.id, taskTitle: task.title, taskNum: task.num || null, location: task.location || "" });
-              if (entry && onAddComment) {
-                await onAddComment(task.id, {
-                  id: genId(),
-                  userId: currentUser.id,
-                  userName: currentUser.name,
-                  text: `🛒 חסר לקנייה: ${entry.name}${entry.qty ? ` ×${entry.qty}` : ""}${entry.note ? ` — ${entry.note}` : ""}`,
-                  createdAt: Date.now(),
-                });
-              }
-              return entry;
-            }}
-          />
         )}
         <div className="flex gap-2">
           <textarea
@@ -12089,6 +12071,7 @@ function TasksTab({ tasks, persistTasks, deleteTasksById, users, currentUser, sh
   const [detailTask, setDetailTask] = useState(null);
   const [resolveTask, setResolveTask] = useState(null); // task being closed → prompt for issue/fix
   const [reassignTask, setReassignTask] = useState(null); // task being moved to another employee
+  const [missingTask, setMissingTask] = useState(null); // task whose "🛒 חסר מוצר" form is open
   const [reassignNotify, setReassignNotify] = useState(true);
   const [resIssue, setResIssue] = useState("");
   const [resFix, setResFix] = useState("");
@@ -12123,7 +12106,7 @@ function TasksTab({ tasks, persistTasks, deleteTasksById, users, currentUser, sh
 
   // Add a comment to the freshest copy of the task, so a reply written on another device a moment
   // ago (or a status change) is never overwritten by this device's older copy of the task.
-  async function addTaskComment(taskId, entry) {
+  async function addTaskComment(taskId, entry, keepDetailClosed) {
     const base = await freshTasks();
     let updated = null;
     const next = base.map((t) => {
@@ -12134,7 +12117,7 @@ function TasksTab({ tasks, persistTasks, deleteTasksById, users, currentUser, sh
     });
     if (!updated) return;
     await persistTasks(next);
-    setDetailTask(updated);
+    if (!keepDetailClosed) setDetailTask(updated);
   }
 
   async function saveTask(updated) {
@@ -12444,8 +12427,6 @@ function TasksTab({ tasks, persistTasks, deleteTasksById, users, currentUser, sh
           onAddComment={addTaskComment}
           notifyUser={notifyUser}
           onClose={() => setDetailTask(null)}
-          onReportMissing={onReportMissing}
-          products={products}
         />
       )}
 
@@ -12503,6 +12484,36 @@ function TasksTab({ tasks, persistTasks, deleteTasksById, users, currentUser, sh
                 ביטול
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {missingTask && (
+        <div className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center" style={{ background: "rgba(35,31,61,0.55)" }} onClick={() => setMissingTask(null)}>
+          <div dir="rtl" onClick={(e) => e.stopPropagation()} style={{ background: C.paper, width: "100%", maxWidth: 480, maxHeight: "85vh", overflowY: "auto", borderRadius: "20px 20px 0 0", padding: 18, margin: "0 auto" }}>
+            <div className="wh-display font-black text-lg mb-1" style={{ color: C.ink }}>🛒 חסר מוצר לקנייה</div>
+            <div className="text-sm mb-3" style={{ color: C.steel }}>{missingTask.num ? `#${missingTask.num} · ` : ""}{missingTask.title}</div>
+            <MissingItemReporter
+              startOpen
+              products={products}
+              onCancel={() => setMissingTask(null)}
+              onReport={async (it) => {
+                const task = missingTask;
+                const entry = await onReportMissing({ ...it, taskId: task.id, taskTitle: task.title, taskNum: task.num || null, location: task.location || "" });
+                if (entry) {
+                  await addTaskComment(task.id, {
+                    id: genId(),
+                    userId: currentUser.id,
+                    userName: currentUser.name,
+                    text: `🛒 חסר לקנייה: ${entry.name}${entry.qty ? ` ×${entry.qty}` : ""}${entry.note ? ` — ${entry.note}` : ""}`,
+                    createdAt: Date.now(),
+                  }, true);
+                  setMissingTask(null);
+                  showToast(`"${entry.name}" נוסף לרשימת הקניות ✓`);
+                }
+                return entry;
+              }}
+            />
           </div>
         </div>
       )}
@@ -12655,6 +12666,15 @@ function TasksTab({ tasks, persistTasks, deleteTasksById, users, currentUser, sh
                 >
                   👤 העבר לעובד
                 </button>
+                {onReportMissing && t.status !== "done" && (
+                  <button
+                    onClick={() => setMissingTask(t)}
+                    className="px-3 py-1 rounded-2xl text-sm font-bold"
+                    style={{ background: C.mustard, color: C.ink }}
+                  >
+                    🛒 חסר מוצר
+                  </button>
+                )}
                 {(() => {
                   const loc = (locations || []).find((l) => l.id === t.locationId);
                   const hasPhoto = !!(t.imageData || loc?.imageData);
