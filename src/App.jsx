@@ -81,6 +81,7 @@ const KEYS = {
   personalPurchases: "kitchen-personal-purchases",
   messages: "kitchen-messages",
   chatReads: "kitchen-chat-reads",
+  repairShopping: "kitchen-repair-shopping",
 };
 
 const SETUP_SQL = `create table kv_store (
@@ -428,6 +429,19 @@ function nsKey(baseKey) {
    task the server is missing — so a write built on this can never wipe tasks created on
    another device, and also never loses this device's own unsynced changes. Returns null
    only if we truly have nothing (offline with no cache). */
+/* Freshest copy of any shared key straight from the server (falls back to the cache when
+   offline), for read-modify-write of lists that several people add to. */
+async function loadKeyFresh(baseKey, fallback) {
+  try {
+    await netReady();
+    if (isOnline()) {
+      const res = await window.storage.get(nsKey(baseKey), true);
+      return res ? JSON.parse(res.value) : fallback;
+    }
+  } catch (e) { /* fall back to cache */ }
+  return loadKey(baseKey, fallback);
+}
+
 async function loadTasksFresh() {
   const key = nsKey(KEYS.tasks);
   const cached = await cacheGet(key);
@@ -4997,6 +5011,8 @@ function App() {
   const [sharedFiles, setSharedFiles] = useState(null);   // images shared into the app from the phone's share menu
   const [chatOpenSignal, setChatOpenSignal] = useState(0); // bump to open the internal chat from the header
   const [chatUnread, setChatUnread] = useState(0);         // unread chat count, shown on the header chat button
+  const [repairShopping, setRepairShopping] = useState([]); // shopping list for repairs (חסר מוצר מתוך משימה)
+  const [showShopping, setShowShopping] = useState(false);
 
   // When a push notification is tapped, the app opens with the target in the URL.
   // Read it once on startup, navigate to the right screen, then clean the URL.
@@ -5027,6 +5043,8 @@ function App() {
             if (shared && shared.files.length) setSharedFiles(shared);
             setNewTaskSignal((n) => n + 1);
           });
+        } else if (t === "shopping") {
+          setShowShopping(true);
         } else if (t) {
           setTab(t);
         }
@@ -5253,6 +5271,7 @@ function App() {
     setLoaded(false);
     seenNotifIdsRef.current = null;
     (async () => {
+      loadKey(KEYS.repairShopping, []).then((rs) => setRepairShopping(Array.isArray(rs) ? rs : [])).catch(() => {});
       const [orgProfiles, p, t, s, n, m, w, r, sl, oh, loc, dt, tc, orq, ur, ut, pp, del] = await Promise.all([
         (async () => {
           try {
@@ -5515,6 +5534,7 @@ function App() {
       },
       [KEYS.unitTemplates]: async () => setUnitTemplates((await loadKey(KEYS.unitTemplates, {})) || {}),
       [KEYS.personalPurchases]: async () => setPersonalPurchases((await loadKey(KEYS.personalPurchases, [])) || []),
+      [KEYS.repairShopping]: async () => setRepairShopping((await loadKey(KEYS.repairShopping, [])) || []),
       [DORM_KEYS.rooms]: async () => setDormSignal((n) => n + 1),
       [DORM_KEYS.students]: async () => setDormSignal((n) => n + 1),
       [DORM_KEYS.deletes]: async () => setDormSignal((n) => n + 1),
@@ -5813,6 +5833,7 @@ function App() {
     const { tab: target, section, taskId, requestId, orderMode } = n.link;
 
     if (orderMode) setOrderModeSignal({ mode: orderMode, n: Date.now() });
+    if (target === "shopping") { setShowShopping(true); return; }
     if (section) setAdminSection(section);
     if (requestId) setFocusUnitReqId(requestId);
     if (taskId) setFocusTaskId(taskId);
@@ -6185,6 +6206,37 @@ function App() {
     setUnitTemplates(next);
     await saveKey(KEYS.unitTemplates, next);
   }
+  /* Repair shopping list: change it through a function applied to the FRESHEST server
+     copy, so two workers reporting at the same time never overwrite each other. */
+  async function updateRepairShopping(fn) {
+    let base = repairShopping;
+    try { const latest = await loadKeyFresh(KEYS.repairShopping, null); if (Array.isArray(latest)) base = latest; } catch (e) {}
+    const next = fn(base || []).slice(0, 500);
+    setRepairShopping(next);
+    await saveKey(KEYS.repairShopping, next);
+  }
+  async function addRepairShoppingItem(item) {
+    const entry = {
+      id: genId(),
+      name: String(item.name || "").trim(),
+      qty: String(item.qty || "").trim(),
+      note: String(item.note || "").trim(),
+      taskId: item.taskId || "",
+      taskTitle: item.taskTitle || "",
+      taskNum: item.taskNum || null,
+      location: item.location || "",
+      byId: currentUser?.id || "",
+      byName: currentUser?.name || "",
+      createdAt: Date.now(),
+      status: "open",
+    };
+    if (!entry.name) return null;
+    await updateRepairShopping((list) => [entry, ...list]);
+    const where = entry.taskTitle ? ` (משימה: ${entry.taskTitle})` : "";
+    await notifyManagers(`🛒 ${entry.byName || "עובד"} דיווח שצריך לקנות: ${entry.name}${entry.qty ? ` ×${entry.qty}` : ""}${where}`, { tab: "shopping" });
+    return entry;
+  }
+
   async function persistPersonalPurchases(next) {
     setPersonalPurchases(next);
     await saveKey(KEYS.personalPurchases, next);
@@ -6427,6 +6479,20 @@ function App() {
         </div>
         <div className="flex items-center gap-2">
           <button
+            onClick={() => setShowShopping(true)}
+            className="relative text-lg px-2 py-1 rounded-full"
+            style={{ background: "rgba(255,255,255,0.25)" }}
+            aria-label="רשימת קניות לתיקונים"
+            title="רשימת קניות"
+          >
+            🛒
+            {repairShopping.filter((x) => x.status !== "bought").length > 0 && (
+              <span style={{ position: "absolute", top: -4, right: -4, background: "#dc2626", color: "#fff", borderRadius: 12, minWidth: 18, height: 18, fontSize: 11, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center", padding: "0 4px" }}>
+                {repairShopping.filter((x) => x.status !== "bought").length}
+              </span>
+            )}
+          </button>
+          <button
             onClick={() => setChatOpenSignal((n) => n + 1)}
             className="relative text-lg px-2 py-1 rounded-full"
             style={{ background: "rgba(255,255,255,0.25)" }}
@@ -6468,6 +6534,20 @@ function App() {
       </div>
 
       <SyncBar showToast={showToast} />
+
+      {showShopping && (
+        <RepairShoppingScreen
+          list={repairShopping}
+          update={updateRepairShopping}
+          addItem={addRepairShoppingItem}
+          products={products}
+          currentUser={currentUser}
+          isManager={isManager(currentUser)}
+          showToast={showToast}
+          onClose={() => setShowShopping(false)}
+          onOpenTask={(taskId) => { setShowShopping(false); setFocusTaskId(taskId); setTab("tasks"); }}
+        />
+      )}
 
       {showNotifications && (
         <div
@@ -6641,6 +6721,8 @@ function App() {
             newTaskSignal={newTaskSignal}
             sharedFiles={sharedFiles}
             onSharedConsumed={() => setSharedFiles(null)}
+            onReportMissing={addRepairShoppingItem}
+            products={products}
           />
         )}
         {tab === "map" && (
@@ -11009,7 +11091,178 @@ function DishOrderReminderEditor({ item, onSave }) {
   );
 }
 
-function TaskDetail({ task, users, currentUser, onSave, onClose, catById, notifyUser, onAddComment }) {
+/* ---------- Repair shopping list (רשימת קניות לתיקונים) ----------
+   Workers report from inside a task that something is missing and has to be bought;
+   it lands in one shared list the manager opens from the 🛒 button in the header. */
+function MissingItemReporter({ products, onReport }) {
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState("");
+  const [qty, setQty] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function send() {
+    if (!name.trim() || busy) return;
+    setBusy(true);
+    try {
+      const entry = await onReport({ name, qty, note });
+      if (entry) { setName(""); setQty(""); setNote(""); setOpen(false); }
+    } finally { setBusy(false); }
+  }
+  const term = name.trim();
+  const matches = term && !(products || []).some((p) => (p.name || "").trim() === term)
+    ? (products || []).filter((p) => (p.name || "").includes(term)).slice(0, 5)
+    : [];
+  if (!open) {
+    return (
+      <button
+        onClick={() => setOpen(true)}
+        className="w-full py-2 mb-2 rounded-2xl text-sm font-bold"
+        style={{ background: "rgba(245,166,35,0.15)", color: C.ink, border: `1.5px dashed ${C.mustard}` }}
+      >
+        🛒 חסר מוצר? דווח לרשימת הקניות
+      </button>
+    );
+  }
+  return (
+    <div className="p-3 mb-2 rounded-2xl flex flex-col gap-2" style={{ background: C.paper, border: `1.5px solid ${C.mustard}` }}>
+      <div className="text-sm font-bold" style={{ color: C.ink }}>🛒 מה צריך לקנות?</div>
+      <div style={{ position: "relative" }}>
+        <input
+          autoFocus
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="שם המוצר, למשל: ברז פרח, נורת לד"
+          className="w-full p-2 rounded-xl border text-sm"
+          style={{ borderColor: C.kraftDark }}
+        />
+        {matches.length > 0 && (
+          <div style={{ position: "absolute", top: "100%", right: 0, left: 0, zIndex: 20, background: C.kraft, border: `1px solid ${C.kraftDark}`, borderRadius: 12, marginTop: 4, boxShadow: "0 6px 16px rgba(0,0,0,0.15)" }}>
+            {matches.map((p) => (
+              <button key={p.id} onClick={() => setName(p.name)} className="w-full text-right px-3 py-2 text-sm" style={{ color: C.ink, background: C.kraft }}>{p.name}</button>
+            ))}
+          </div>
+        )}
+      </div>
+      <div className="flex gap-2">
+        <input value={qty} onChange={(e) => setQty(e.target.value)} placeholder="כמות" className="w-20 p-2 rounded-xl border text-sm text-center" style={{ borderColor: C.kraftDark }} />
+        <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="פירוט (מידה, דגם, איפה קונים...)" className="flex-1 p-2 rounded-xl border text-sm" style={{ borderColor: C.kraftDark }} />
+      </div>
+      <div className="flex gap-2">
+        <button onClick={send} disabled={!name.trim() || busy} className="flex-1 py-2 rounded-xl text-sm font-bold" style={{ background: name.trim() ? C.sage : C.kraft, color: name.trim() ? "#fff" : C.steel }}>
+          {busy ? "שולח..." : "שלח לרשימת הקניות"}
+        </button>
+        <button onClick={() => setOpen(false)} className="px-3 py-2 rounded-xl text-sm font-bold" style={{ background: C.kraft, color: C.ink }}>ביטול</button>
+      </div>
+    </div>
+  );
+}
+
+function RepairShoppingScreen({ list, update, addItem, products, currentUser, isManager: canManage, showToast, onClose, onOpenTask }) {
+  const [view, setView] = useState("open"); // open | bought
+  const [adding, setAdding] = useState(false);
+  const items = (list || []).filter((x) => (view === "open" ? x.status !== "bought" : x.status === "bought"));
+  const openCount = (list || []).filter((x) => x.status !== "bought").length;
+  const canEdit = (x) => canManage || x.byId === currentUser?.id;
+
+  async function toggleBought(x) {
+    const bought = x.status !== "bought";
+    await update((l) => l.map((e) => (e.id === x.id ? { ...e, status: bought ? "bought" : "open", boughtAt: bought ? Date.now() : null, boughtBy: bought ? currentUser?.name || "" : "" } : e)));
+    showToast(bought ? `"${x.name}" סומן כנקנה ✓` : `"${x.name}" הוחזר לרשימה`);
+  }
+  async function remove(x) {
+    if (typeof window !== "undefined" && !window.confirm(`למחוק את "${x.name}" מהרשימה?`)) return;
+    await update((l) => l.filter((e) => e.id !== x.id));
+  }
+  async function clearBought() {
+    if (typeof window !== "undefined" && !window.confirm("למחוק את כל מה שכבר נקנה?")) return;
+    await update((l) => l.filter((e) => e.status !== "bought"));
+  }
+  function shareText() {
+    const open = (list || []).filter((x) => x.status !== "bought");
+    if (!open.length) return showToast("הרשימה ריקה");
+    const lines = ["*🛒 רשימת קניות לתיקונים*", ""];
+    open.forEach((x) => {
+      lines.push(`• ${x.name}${x.qty ? ` ×${x.qty}` : ""}${x.note ? ` — ${x.note}` : ""}${x.location ? ` (${x.location})` : ""}`);
+    });
+    openWhatsapp("", lines.join("\n"));
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex flex-col wh-body" style={{ background: C.paper }} dir="rtl">
+      <div className="flex justify-between items-center p-4" style={{ background: C.brand, color: "#fff" }}>
+        <div className="wh-display font-black text-lg">🛒 רשימת קניות לתיקונים</div>
+        <button onClick={onClose} className="px-3 py-1 rounded-full text-sm font-bold" style={{ background: "rgba(255,255,255,0.25)", color: "#fff" }}>סגור</button>
+      </div>
+      <div className="p-4 flex-1 overflow-y-auto">
+        <div className="flex gap-2 mb-3">
+          <button onClick={() => setView("open")} className="flex-1 py-2 rounded-2xl text-sm font-bold" style={{ background: view === "open" ? C.brand : C.kraft, color: view === "open" ? "#fff" : C.ink }}>לקנות ({openCount})</button>
+          <button onClick={() => setView("bought")} className="flex-1 py-2 rounded-2xl text-sm font-bold" style={{ background: view === "bought" ? C.brand : C.kraft, color: view === "bought" ? "#fff" : C.ink }}>נקנה</button>
+        </div>
+
+        {view === "open" && (
+          <div className="mb-3">
+            {adding ? (
+              <MissingItemReporter products={products} onReport={async (it) => { const e = await addItem(it); if (e) { setAdding(false); showToast("נוסף לרשימה ✓"); } return e; }} />
+            ) : (
+              <div className="flex gap-2">
+                <button onClick={() => setAdding(true)} className="flex-1 py-2 rounded-2xl text-sm font-bold" style={{ background: C.sage, color: "#fff" }}>➕ הוסף מוצר</button>
+                {canManage && openCount > 0 && (
+                  <button onClick={shareText} className="px-3 py-2 rounded-2xl text-sm font-bold" style={{ background: "#25D366", color: "#fff" }}>📤 וואטסאפ</button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {items.length === 0 ? (
+          <p className="text-sm text-center py-8" style={{ color: C.steel }}>
+            {view === "open" ? "אין כרגע מה לקנות. עובדים יכולים לדווח מתוך משימה: 🛒 חסר מוצר?" : "עדיין לא סומן שום דבר כנקנה."}
+          </p>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {items.map((x) => (
+              <div key={x.id} className="p-3 rounded-2xl" style={{ background: C.kraft, border: `1px solid ${C.kraftDark}`, opacity: x.status === "bought" ? 0.75 : 1 }}>
+                <div className="flex justify-between items-start gap-2">
+                  <div className="flex-1">
+                    <div className="font-bold" style={{ color: C.ink, textDecoration: x.status === "bought" ? "line-through" : "none" }}>
+                      {x.name}{x.qty ? <span style={{ color: C.accent }}> ×{x.qty}</span> : null}
+                    </div>
+                    {x.note && <div className="text-sm" style={{ color: C.ink }}>{x.note}</div>}
+                    <div className="text-xs mt-1" style={{ color: C.steel }}>
+                      {x.byName ? `${x.byName} · ` : ""}{fmtStamp(x.createdAt)}{x.location ? ` · 📍 ${x.location}` : ""}
+                      {x.status === "bought" && x.boughtAt ? ` · נקנה ${fmtStamp(x.boughtAt)}${x.boughtBy ? ` ע״י ${x.boughtBy}` : ""}` : ""}
+                    </div>
+                    {x.taskId && (
+                      <button onClick={() => onOpenTask(x.taskId)} className="text-xs font-bold mt-1" style={{ color: C.accent }}>
+                        📋 משימה{x.taskNum ? ` #${x.taskNum}` : ""}: {x.taskTitle}
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    {canManage && (
+                      <button onClick={() => toggleBought(x)} className="px-3 py-1.5 rounded-xl text-xs font-bold" style={{ background: x.status === "bought" ? C.kraft : C.sage, color: x.status === "bought" ? C.ink : "#fff", border: `1px solid ${C.kraftDark}` }}>
+                        {x.status === "bought" ? "↩️ החזר" : "✓ נקנה"}
+                      </button>
+                    )}
+                    {canEdit(x) && (
+                      <button onClick={() => remove(x)} className="px-3 py-1.5 rounded-xl text-xs font-bold" style={{ background: C.paper, color: C.stamp, border: `1px solid ${C.kraftDark}` }}>🗑️</button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {view === "bought" && items.length > 0 && canManage && (
+          <button onClick={clearBought} className="w-full mt-3 py-2 rounded-2xl text-sm font-bold" style={{ background: C.kraft, color: C.stamp, border: `1px solid ${C.stamp}` }}>🗑️ נקה את מה שנקנה</button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function TaskDetail({ task, users, currentUser, onSave, onClose, catById, notifyUser, onAddComment, onReportMissing, products }) {
   const [comment, setComment] = useState("");
   const [customDate, setCustomDate] = useState("");
   const [customTime, setCustomTime] = useState("09:00");
@@ -11197,6 +11450,24 @@ function TaskDetail({ task, users, currentUser, onSave, onClose, catById, notify
               📷 תמונה בבקשה
             </button>
           </div>
+        )}
+        {onReportMissing && (
+          <MissingItemReporter
+            products={products}
+            onReport={async (it) => {
+              const entry = await onReportMissing({ ...it, taskId: task.id, taskTitle: task.title, taskNum: task.num || null, location: task.location || "" });
+              if (entry && onAddComment) {
+                await onAddComment(task.id, {
+                  id: genId(),
+                  userId: currentUser.id,
+                  userName: currentUser.name,
+                  text: `🛒 חסר לקנייה: ${entry.name}${entry.qty ? ` ×${entry.qty}` : ""}${entry.note ? ` — ${entry.note}` : ""}`,
+                  createdAt: Date.now(),
+                });
+              }
+              return entry;
+            }}
+          />
         )}
         <div className="flex gap-2">
           <textarea
@@ -11805,7 +12076,7 @@ function MapTab({ mapRooms, persistMapRooms, deleteMapRoomById, tasks, persistTa
   );
 }
 
-function TasksTab({ tasks, persistTasks, deleteTasksById, users, currentUser, showToast, notifyUser, locations, taskCategories, focusTaskId, onFocusConsumed, newTaskSignal, sharedFiles, onSharedConsumed }) {
+function TasksTab({ tasks, persistTasks, deleteTasksById, users, currentUser, showToast, notifyUser, locations, taskCategories, focusTaskId, onFocusConsumed, newTaskSignal, sharedFiles, onSharedConsumed, onReportMissing, products }) {
   const [showNew, setShowNew] = useState(false);
   useEffect(() => {
     // Opened via the header "add task" button or the home-screen shortcut.
@@ -12173,6 +12444,8 @@ function TasksTab({ tasks, persistTasks, deleteTasksById, users, currentUser, sh
           onAddComment={addTaskComment}
           notifyUser={notifyUser}
           onClose={() => setDetailTask(null)}
+          onReportMissing={onReportMissing}
+          products={products}
         />
       )}
 
@@ -13725,6 +13998,7 @@ const BACKUP_KEYS = [
   [KEYS.unitRequests, "בקשות מהמחסן"],
   [KEYS.unitTemplates, "תבניות מחסן"],
   [KEYS.personalPurchases, "קניות פרטיות"],
+  [KEYS.repairShopping, "רשימת קניות לתיקונים"],
   [KEYS.messages, "צ'אט פנימי"],
   [KEYS.chatReads, "סימוני קריאה"],
 ];
