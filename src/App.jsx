@@ -289,6 +289,9 @@ function canManageDorms(user) {
 }
 
 const isManager = (u) => u?.role === "manager";
+/** Order reminders ("🛒 להזמין צ'יפס") live in the tasks store so the reminder engine
+    fires them, but they are shown in their own place (הזמנות ← תזכורות), not in tasks. */
+const isOrderReminder = (t) => !!t && t.kind === "order-reminder";
 const isSupervisor = (u) => u?.role === "supervisor";
 
 /** Can this user open a given admin screen? */
@@ -4955,6 +4958,8 @@ function App() {
       const tk = params.get("taskId");
       const rq = params.get("requestId");
       const action = params.get("action");
+      const om = params.get("orderMode");
+      if (om) setOrderModeSignal({ mode: om, n: Date.now() });
       if (t || s || tk || rq || action) {
         deepLinkRef.current = true;
         if (s) setAdminSection(s);
@@ -5625,11 +5630,14 @@ function App() {
       await persistTasks(next);
 
       for (const t of due) {
-        const msg = `⏰ תזכורת: ${t.title}`;
-        const link = { tab: "tasks", taskId: t.id };
+        const orderRem = isOrderReminder(t);
+        const msg = orderRem ? `🔔 תזכורת הזמנה: ${t.title.replace(/^🛒 /, "")}` : `⏰ תזכורת: ${t.title}`;
+        const link = orderRem ? { tab: "order", orderMode: "reminders" } : { tab: "tasks", taskId: t.id };
         // Deliver to the assignee, or the creator if nobody is assigned. Uses the
         // low-level delivery so a reminder you set for yourself still reaches you.
+        // Order reminders also go to every manager (auto ones are created by whoever synced the menu).
         const recipients = new Set([t.assignedToId || t.createdById].filter(Boolean));
+        if (orderRem) (users || []).filter((u) => isManager(u)).forEach((u) => recipients.add(u.id));
         for (const uid of recipients) {
           await deliverNotification(uid, msg, link);
         }
@@ -5638,9 +5646,98 @@ function App() {
 
     checkFollowUps();
     const interval = setInterval(checkFollowUps, 5 * 60 * 1000);
-    return () => clearInterval(interval);
+    // Also wake up exactly when the next reminder is due, so it fires on the minute
+    // instead of up to 5 minutes late.
+    const nowMs = Date.now();
+    const nextDue = (tasks || [])
+      .filter((t) => t.followUpAt && !t.followUpFiredAt && t.status !== "done" && t.followUpAt > nowMs)
+      .reduce((min, t) => Math.min(min, t.followUpAt), Infinity);
+    let exactTimer = null;
+    if (nextDue !== Infinity && nextDue - nowMs < 6 * 60 * 60 * 1000) {
+      exactTimer = setTimeout(() => { checkFollowUps(); setReminderTick((n) => n + 1); }, nextDue - nowMs + 1000);
+    }
+    return () => { clearInterval(interval); if (exactTimer) clearTimeout(exactTimer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, currentUser?.id, tasks]);
+
+  // ---- Order reminders: separate from tasks + pop up on screen at their time ----
+  const [reminderTick, setReminderTick] = useState(0); // bumps when a reminder comes due
+  const [orderModeSignal, setOrderModeSignal] = useState(null); // { mode, n } → OrderTab opens that mode
+  const [hiddenOrderPops, setHiddenOrderPops] = useState(() => {
+    try { return JSON.parse(localStorage.getItem("order-rem-hidden") || "{}") || {}; } catch (e) { return {}; }
+  });
+  function hideOrderPop(id) {
+    const next = { ...hiddenOrderPops, [id]: Date.now() };
+    // keep the list small: forget entries older than 14 days
+    Object.keys(next).forEach((k) => { if (Date.now() - next[k] > 14 * 864e5) delete next[k]; });
+    setHiddenOrderPops(next);
+    try { localStorage.setItem("order-rem-hidden", JSON.stringify(next)); } catch (e) {}
+  }
+  useEffect(() => {
+    // Re-check once a minute so a popup appears on time even with no other activity.
+    const t = setInterval(() => setReminderTick((n) => n + 1), 60 * 1000);
+    return () => clearInterval(t);
+  }, []);
+  const tasksLatestRef = useRef(tasks);
+  tasksLatestRef.current = tasks;
+  const viewTasks = (tasks || []).filter((t) => !isOrderReminder(t));
+  // Screens that only see regular tasks save through this, so the hidden order
+  // reminders are never dropped from the shared list.
+  async function persistViewTasks(next) {
+    const ids = new Set((next || []).map((t) => t.id));
+    const keep = (tasksLatestRef.current || []).filter((t) => isOrderReminder(t) && !ids.has(t.id));
+    await persistTasks([...(next || []), ...keep]);
+  }
+  const dueOrderPops = (() => {
+    void reminderTick;
+    if (!currentUser) return [];
+    const now = Date.now();
+    return (tasks || []).filter((t) =>
+      isOrderReminder(t) && t.status !== "done" && t.followUpAt && t.followUpAt <= now &&
+      now - t.followUpAt < 3 * 864e5 && !hiddenOrderPops[`${t.id}|${t.followUpAt}`] &&
+      (isManager(currentUser) || t.createdById === currentUser.id || t.assignedToId === currentUser.id)
+    ).sort((a, b) => a.followUpAt - b.followUpAt);
+  })();
+  async function orderPopDone(t) {
+    let base = tasksLatestRef.current || [];
+    try { const latest = await loadTasksFresh(); if (Array.isArray(latest)) base = latest; } catch (e) {}
+    await persistTasks(base.map((x) => (x.id === t.id ? { ...x, status: "done", completedAt: Date.now() } : x)));
+    showToast("סומן כהוזמן ✓");
+  }
+  async function orderPopSnooze(t, ms) {
+    let base = tasksLatestRef.current || [];
+    try { const latest = await loadTasksFresh(); if (Array.isArray(latest)) base = latest; } catch (e) {}
+    const at = Date.now() + ms;
+    await persistTasks(base.map((x) => (x.id === t.id ? { ...x, followUpAt: at, followUpFiredAt: null } : x)));
+    showToast(`התזכורת תקפוץ שוב ב-${new Date(at).toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" })}`);
+  }
+  const orderPopup = dueOrderPops.length > 0 ? (() => {
+    const t = dueOrderPops[0];
+    return (
+      <div className="fixed inset-0 flex items-center justify-center p-4" style={{ background: "rgba(35,31,61,0.55)", zIndex: 9000 }} dir="rtl">
+        <div className="w-full wh-body" style={{ maxWidth: 420, background: C.paper, borderRadius: 24, padding: 18, boxShadow: "0 12px 40px rgba(0,0,0,0.3)" }}>
+          <div className="text-xs font-bold mb-1" style={{ color: C.accent }}>
+            🔔 תזכורת הזמנה{dueOrderPops.length > 1 ? ` · עוד ${dueOrderPops.length - 1}` : ""}
+          </div>
+          <div className="wh-display font-black text-lg mb-1" style={{ color: C.ink }}>{t.title.replace(/^🛒 /, "")}</div>
+          <div className="text-xs mb-4" style={{ color: C.steel }}>
+            נקבע ל-{new Date(t.followUpAt).toLocaleString("he-IL", { weekday: "long", day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit" })}
+          </div>
+          <div className="flex flex-col gap-2">
+            <button onClick={() => orderPopDone(t)} className="w-full py-3 rounded-2xl font-bold" style={{ background: C.sage, color: "#fff" }}>✓ הוזמן</button>
+            <div className="flex gap-2">
+              <button onClick={() => orderPopSnooze(t, 60 * 60 * 1000)} className="flex-1 py-2 rounded-2xl text-sm font-bold" style={{ background: C.kraft, color: C.ink, border: `1px solid ${C.kraftDark}` }}>⏰ עוד שעה</button>
+              <button onClick={() => orderPopSnooze(t, 3 * 60 * 60 * 1000)} className="flex-1 py-2 rounded-2xl text-sm font-bold" style={{ background: C.kraft, color: C.ink, border: `1px solid ${C.kraftDark}` }}>⏰ עוד 3 שעות</button>
+            </div>
+            <div className="flex gap-2">
+              <button onClick={() => { hideOrderPop(`${t.id}|${t.followUpAt}`); setOrderModeSignal({ mode: "reminders", n: Date.now() }); setTab("order"); }} className="flex-1 py-2 rounded-2xl text-sm font-bold" style={{ background: C.brand, color: "#fff" }}>📋 לתזכורות ההזמנה</button>
+              <button onClick={() => hideOrderPop(`${t.id}|${t.followUpAt}`)} className="px-4 py-2 rounded-2xl text-sm font-bold" style={{ background: C.kraft, color: C.steel }}>סגור</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  })() : null;
 
   // Reading = marking as read: while the bell panel is open, clear the unread
   // flag for this user's notifications after a moment, so the badge count clears.
@@ -5663,8 +5760,9 @@ function App() {
     setShowNotifications(false);
 
     if (!n.link) return;
-    const { tab: target, section, taskId, requestId } = n.link;
+    const { tab: target, section, taskId, requestId, orderMode } = n.link;
 
+    if (orderMode) setOrderModeSignal({ mode: orderMode, n: Date.now() });
     if (section) setAdminSection(section);
     if (requestId) setFocusUnitReqId(requestId);
     if (taskId) setFocusTaskId(taskId);
@@ -6061,6 +6159,7 @@ function App() {
         const p = new URLSearchParams();
         if (link.tab) p.set("tab", link.tab);
         if (link.section) p.set("section", link.section);
+        if (link.orderMode) p.set("orderMode", link.orderMode);
         if (link.requestId) p.set("requestId", link.requestId);
         if (link.taskId) {
           p.set("taskId", link.taskId);
@@ -6213,7 +6312,7 @@ function App() {
       onExit: exitKiosk,
     };
     if (kioskParam === "report") {
-      return <><KioskReport tasks={tasks} persistTasks={persistTasks} taskCategories={taskCategories} locations={locations} notifyManagers={notifyManagers} onExit={exitKiosk} />{pinModal}<ImageLightbox /></>;
+      return <><KioskReport tasks={viewTasks} persistTasks={persistViewTasks} taskCategories={taskCategories} locations={locations} notifyManagers={notifyManagers} onExit={exitKiosk} />{pinModal}<ImageLightbox /></>;
     }
     if (kioskParam === "camera") {
       return <><KioskCameraScanner {...kioskProps} onSwitchMode={() => goToKiosk("1")} />{pinModal}</>;
@@ -6242,6 +6341,7 @@ function App() {
       <style>{FONTS}</style>
       {pinModal}
       <ImageLightbox />
+      {orderPopup}
       <div
         style={{
           position: "fixed",
@@ -6423,7 +6523,7 @@ function App() {
         )}
         {tab === "dashboard" && (
           <Dashboard
-            tasks={tasks}
+            tasks={viewTasks}
             products={products}
             orderHistory={orderHistory}
             users={users}
@@ -6472,12 +6572,13 @@ function App() {
             deleteOrderHistoryEntry={deleteOrderHistoryEntry}
             savedMenus={savedMenus}
             persistSavedMenus={persistSavedMenus}
+            orderModeSignal={orderModeSignal}
           />
         )}
         {tab === "tasks" && (
           <TasksTab
-            tasks={tasks}
-            persistTasks={persistTasks}
+            tasks={viewTasks}
+            persistTasks={persistViewTasks}
             deleteTasksById={deleteTasksById}
             users={users}
             currentUser={currentUser}
@@ -6497,8 +6598,8 @@ function App() {
             mapRooms={mapRooms}
             persistMapRooms={persistMapRooms}
             deleteMapRoomById={deleteMapRoomById}
-            tasks={tasks}
-            persistTasks={persistTasks}
+            tasks={viewTasks}
+            persistTasks={persistViewTasks}
             currentUser={currentUser}
             showToast={showToast}
             notifyManagers={notifyManagers}
@@ -6564,8 +6665,8 @@ function App() {
             unitRequests={unitRequests}
             persistUnitRequests={persistUnitRequests}
             logStockChange={logStockChange}
-            tasks={tasks}
-            persistTasks={persistTasks}
+            tasks={viewTasks}
+            persistTasks={persistViewTasks}
             orderHistory={orderHistory}
             personalPurchases={personalPurchases}
             persistPersonalPurchases={persistPersonalPurchases}
@@ -7579,7 +7680,7 @@ function usageStatus(p, now) {
   };
 }
 
-function OrderTab({ lowStock, products, persistProducts, settings, persistSettings, isManager, tasks, persistTasks, deleteTasksById, menuItems, persistMenuItems, weeklyMenu, persistWeeklyMenu, showToast, dishTypes, persistDishTypes, currentUser, orderRequests, persistOrderRequests, notifyManagers, recordOrder, orderHistory, deleteOrderHistoryEntry, savedMenus, persistSavedMenus }) {
+function OrderTab({ lowStock, products, persistProducts, settings, persistSettings, isManager, tasks, persistTasks, deleteTasksById, menuItems, persistMenuItems, weeklyMenu, persistWeeklyMenu, showToast, dishTypes, persistDishTypes, currentUser, orderRequests, persistOrderRequests, notifyManagers, recordOrder, orderHistory, deleteOrderHistoryEntry, savedMenus, persistSavedMenus, orderModeSignal }) {
   const mayApprove = canSendOrders(currentUser);
   const myPending = (orderRequests || []).filter((r) => r.createdById === currentUser?.id && r.status === "pending");
   const suppliers = settings.suppliers || [];
@@ -7587,7 +7688,8 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
   const [manualPhone, setManualPhone] = useState(settings.supplierPhone || "");
   const [manualEmail, setManualEmail] = useState(settings.supplierEmail || "");
   const [channel, setChannel] = useState("whatsapp"); // "whatsapp" | "sms" | "email"
-  const [orderMode, setOrderMode] = useState("stock"); // "stock" | "menu" | "week"
+  const [orderMode, setOrderMode] = useState(() => (orderModeSignal && Date.now() - orderModeSignal.n < 10000 ? orderModeSignal.mode : "stock")); // "stock" | "menu" | "week" | "history" | "reminders"
+  useEffect(() => { if (orderModeSignal && orderModeSignal.mode) setOrderMode(orderModeSignal.mode); }, [orderModeSignal]);
   const [qtys, setQtys] = useState({}); // start empty - no quantity is pre-filled; the user types what they want
   const [orderUnits, setOrderUnits] = useState({}); // productId -> chosen unit (יח׳/קרטון/ארגז) for this order, overrides the product's unit
   const [selectedMenuIds, setSelectedMenuIds] = useState([]);
@@ -9503,9 +9605,16 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
         >
           📜 היסטוריה
         </button>
+        <button
+          onClick={() => setOrderMode("reminders")}
+          className="px-3 py-2 rounded-2xl text-sm font-bold whitespace-nowrap"
+          style={{ background: orderMode === "reminders" ? C.brand : C.kraft, color: orderMode === "reminders" ? "#fff" : C.ink }}
+        >
+          🔔 תזכורות{orderReminders.length ? ` (${orderReminders.length})` : ""}
+        </button>
       </div>
 
-      {orderMode !== "history" && (selectedForOrder.length > 0 || pickedIds.length > 0 || Object.keys(orderExtras).length > 0 || adHocItems.length > 0) && (
+      {orderMode !== "history" && orderMode !== "reminders" && (selectedForOrder.length > 0 || pickedIds.length > 0 || Object.keys(orderExtras).length > 0 || adHocItems.length > 0) && (
         <button
           onClick={() => { if (window.confirm("לאפס את כל ההזמנה? כל הסימונים והכמויות יימחקו.")) { clearOrderDraft(); setSentSuppliers([]); showToast("ההזמנה אופסה"); } }}
           className="w-full py-2 mb-4 rounded-2xl text-sm font-bold"
@@ -9515,13 +9624,13 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
         </button>
       )}
 
-      {orderMode !== "history" && (
+      {orderMode === "reminders" && (
         <div className="rounded-2xl p-3 mb-4" style={{ background: C.kraft, border: `1px dashed ${C.kraftDark}` }}>
-          <button onClick={() => setRemOpen((v) => !v)} className="w-full flex justify-between items-center text-sm font-bold" style={{ color: C.ink }}>
-            <span>🔔 תזכורת הזמנה / מוצר ליום מסוים</span>
-            <span>{remOpen ? "▲" : "▼"}</span>
-          </button>
-          {remOpen && (
+          <div className="w-full text-sm font-bold" style={{ color: C.ink }}>
+            🔔 תזכורות הזמנה
+          </div>
+          <p className="text-xs mt-1" style={{ color: C.steel }}>התזכורות כאן נפרדות מהמשימות. בשעה שנקבעה תקפוץ הודעה על המסך ותישלח התראה לטלפון.</p>
+          {(
             <div className="mt-3 flex flex-col gap-2">
               <div style={{ position: "relative" }}>
                 <input
@@ -9580,14 +9689,19 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
 
               {orderReminders.length > 0 && (
                 <div className="mt-2 flex flex-col gap-1">
-                  <div className="text-xs font-bold" style={{ color: C.steel }}>תזכורות קרובות:</div>
+                  <div className="text-xs font-bold" style={{ color: C.steel }}>תזכורות פתוחות:</div>
                   {orderReminders.map((t) => (
-                    <div key={t.id} className="flex justify-between items-center text-sm p-2 rounded-xl" style={{ background: C.kraft }}>
+                    <div key={t.id} className="flex justify-between items-center text-sm p-2 rounded-xl" style={{ background: t.followUpAt && t.followUpAt <= Date.now() ? "rgba(231,76,60,0.12)" : C.paper, border: `1px solid ${t.followUpAt && t.followUpAt <= Date.now() ? C.stamp : C.kraftDark}` }}>
                       <span style={{ color: C.ink }}>
                         {t.title.replace(/^🛒 (להזמין: )?/, "")}
                         {t.followUpAt ? <span style={{ color: C.steel }}> · {new Date(t.followUpAt).toLocaleDateString("he-IL", { day: "numeric", month: "numeric" })} {new Date(t.followUpAt).toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" })}</span> : null}
                       </span>
-                      <button onClick={() => dismissOrderReminder(t)} className="px-2 py-1 rounded-lg text-xs font-bold" style={{ background: C.stamp, color: "#fff" }}>✕</button>
+                      <span className="flex gap-1">
+                        {t.followUpAt && t.followUpAt <= Date.now() && (
+                          <button onClick={() => dismissOrderReminder(t)} className="px-2 py-1 rounded-lg text-xs font-bold" style={{ background: C.sage, color: "#fff" }}>✓ הוזמן</button>
+                        )}
+                        <button onClick={() => dismissOrderReminder(t)} title="הסר" className="px-2 py-1 rounded-lg text-xs font-bold" style={{ background: C.stamp, color: "#fff" }}>✕</button>
+                      </span>
                     </div>
                   ))}
                 </div>
