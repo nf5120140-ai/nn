@@ -5692,27 +5692,44 @@ function App() {
     setTermsOk(true);
   }
 
+  const followUpRunRef = useRef(false);
   /* Follow-up reminders. Whichever device is open when one comes due fires it, and
      stamps followUpFiredAt so it never fires twice. Checked on load and every 5 min. */
   useEffect(() => {
     if (!loaded || !currentUser) return;
 
+    const isDue = (t, now) => t.followUpAt && !t.followUpFiredAt && t.followUpAt <= now && t.status !== "done";
+    async function freshList() {
+      try { const latest = await loadTasksFresh(); if (Array.isArray(latest)) return latest; } catch (e) {}
+      return tasksLatestRef.current || tasks;
+    }
     async function checkFollowUps() {
-      const now = Date.now();
-      // Read the freshest list from the server first. This effect captures `tasks`
-      // once at mount, so without this the 5-min timer would re-save a stale list and
-      // silently reopen every task closed since mount.
-      let base = tasks;
-      try { const latest = await loadTasksFresh(); if (Array.isArray(latest)) base = latest; } catch (e) {}
-      const due = base.filter(
-        (t) => t.followUpAt && !t.followUpFiredAt && t.followUpAt <= now && t.status !== "done"
-      );
-      if (due.length === 0) return;
+      // One run at a time on this device.
+      if (followUpRunRef.current) return;
+      followUpRunRef.current = true;
+      try { await runFollowUps(); } finally { followUpRunRef.current = false; }
+    }
+    async function runFollowUps() {
+      // Read the freshest list from the server first, so a stale list is never re-saved.
+      let base = await freshList();
+      if (!base.some((t) => isDue(t, Date.now()))) return;
 
-      const next = base.map((t) =>
-        due.some((d) => d.id === t.id) ? { ...t, followUpFiredAt: now } : t
-      );
-      await persistTasks(next);
+      // Several devices (phones, office PC, kiosk) are open at once and all wake up on
+      // the same minute. Each one waits a random moment, re-reads, stamps its own claim
+      // id, then re-reads again: only the device whose claim survived sends — so every
+      // reminder is sent exactly once.
+      await new Promise((r) => setTimeout(r, 500 + Math.random() * 6000));
+      base = await freshList();
+      const now = Date.now();
+      const claimable = base.filter((t) => isDue(t, now));
+      if (claimable.length === 0) return;
+      const claim = `${currentUser.id}-${Math.random().toString(36).slice(2, 10)}`;
+      const ids = new Set(claimable.map((t) => t.id));
+      await persistTasks(base.map((t) => (ids.has(t.id) ? { ...t, followUpFiredAt: now, followUpFiredBy: claim } : t)));
+      await new Promise((r) => setTimeout(r, 2500));
+      const after = await freshList();
+      const due = after.filter((t) => ids.has(t.id) && t.followUpFiredBy === claim);
+      if (due.length === 0) return;
 
       for (const t of due) {
         const orderRem = isOrderReminder(t);
