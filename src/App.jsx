@@ -8184,7 +8184,10 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
   }
   function loadDraft(draft) {
     const items = draft.items.map((it) => ({
-      product: products.find((p) => p.id === it.productId) || { id: it.productId, name: it.name, unit: it.unit, price: it.price },
+      product: (() => {
+        const real = products.find((p) => p.id === it.productId);
+        return real ? { ...real, unit: it.unit || real.unit } : { id: it.productId, name: it.name, unit: it.unit, price: it.price };
+      })(),
       qty: it.qty,
     }));
     setEditingDraftId(draft.id);
@@ -8201,7 +8204,24 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
   const [importSkip, setImportSkip] = useState([]); // indexes of preview rows the user removed
   const [sheetPasteOpen, setSheetPasteOpen] = useState(false);
   const [sheetPasteText, setSheetPasteText] = useState("");
+  const [importUnit, setImportUnit] = useState(""); // "" = לפי כותרת עמודת הכמות
+  const [importUnitAll, setImportUnitAll] = useState(false); // גם למוצרים שקיימים במלאי
+  const [sheetPasteUnit, setSheetPasteUnit] = useState("יח׳");
   const importFileRef = useRef(null);
+  const unitList = unitOptions(settings);
+  /** יחידה לפי כותרת עמודת הכמות: "כמות ארגזים" -> ארגז */
+  function guessImportUnit(f) {
+    const h = f ? String(f.headers[f.qtyCol] || "") : "";
+    if (/ארגז/.test(h)) return "ארגז";
+    if (/קרטון/.test(h)) return "קרטון";
+    if (/בקבוק/.test(h)) return "בקבוק";
+    if (/מארז/.test(h)) return "מארז";
+    if (/ק"ג|קילו/.test(h)) return 'ק"ג';
+    return "יח׳";
+  }
+  function updatePendingUnit(productId, unit) {
+    setPendingOrder((po) => (po ? { ...po, items: po.items.map((it) => (it.product.id === productId ? { ...it, product: { ...it.product, unit } } : it)) } : po));
+  }
 
   const normImportName = (s) => String(s == null ? "" : s).replace(/["'׳״`]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
   const importNum = (v) => {
@@ -8296,7 +8316,7 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
   }
 
   /** שורות -> שורות הזמנה. מוצר שלא נמצא במלאי נכנס כשורה חופשית (כמו ב"לקנות") */
-  function importRowsToItems(rows, existing = []) {
+  function importRowsToItems(rows, existing = [], unit = "יח׳", unitAll = false) {
     const items = existing.map((it) => ({ ...it }));
     rows.forEach((r) => {
       const qty = Number(r.qty) || 0;
@@ -8307,7 +8327,9 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
         : items.findIndex((it) => normImportName(it.product.name) === normImportName(r.name));
       if (idx >= 0) { items[idx] = { ...items[idx], qty: (Number(items[idx].qty) || 0) + qty }; return; }
       items.push({
-        product: real || { id: "imp-" + genId(), name: r.name, unit: "", price: 0, quantity: 0, supplierId: null },
+        product: real
+          ? (unitAll ? { ...real, unit } : real)
+          : { id: "imp-" + genId(), name: r.name, unit, price: 0, quantity: 0, supplierId: null },
         qty,
       });
     });
@@ -8315,12 +8337,12 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
   }
 
   function resetImport() {
-    setImportOpen(false); setImportText(""); setImportFile(null); setImportSupplier("__auto__"); setImportSkip([]);
+    setImportOpen(false); setImportText(""); setImportFile(null); setImportSupplier("__auto__"); setImportSkip([]); setImportUnit(""); setImportUnitAll(false);
   }
 
   function openImportedOrder(rows) {
     if (rows.length === 0) { showToast("לא נמצאו שורות עם שם מוצר וכמות"); return; }
-    const items = importRowsToItems(rows);
+    const items = importRowsToItems(rows, [], importUnit || guessImportUnit(importFile), importUnitAll);
     let sid = importSupplier;
     if (sid === "__auto__") {
       const sids = new Set(items.filter((it) => !String(it.product.id).startsWith("imp-")).map((it) => it.product.supplierId || "__unassigned__"));
@@ -8337,7 +8359,7 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
   function addPastedToPending() {
     const rows = parseImportText(sheetPasteText);
     if (rows.length === 0) { showToast("הדבק שורות של שם מוצר וכמות"); return; }
-    setPendingOrder((po) => (po ? { ...po, items: importRowsToItems(rows, po.items) } : po));
+    setPendingOrder((po) => (po ? { ...po, items: importRowsToItems(rows, po.items, sheetPasteUnit) } : po));
     setSheetPasteText(""); setSheetPasteOpen(false);
     showToast(`נוספו ${rows.length} שורות להזמנה`);
   }
@@ -8416,6 +8438,20 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
           </div>
         )}
 
+        <div className="flex items-end gap-2 mb-2">
+          <label className="flex-1 text-xs" style={{ color: C.steel }}>
+            יחידה למוצרים חדשים
+            <select value={importUnit || guessImportUnit(importFile)} onChange={(e) => setImportUnit(e.target.value)}
+              className="w-full p-2 rounded-2xl border text-sm" style={selStyle}>
+              {unitOptions(settings, [guessImportUnit(importFile)]).map((u) => <option key={u} value={u}>{u}</option>)}
+            </select>
+          </label>
+          <label className="flex-1 text-xs flex items-center gap-1 pb-2" style={{ color: C.ink }}>
+            <input type="checkbox" checked={importUnitAll} onChange={(e) => setImportUnitAll(e.target.checked)} />
+            גם למוצרים שקיימים במלאי
+          </label>
+        </div>
+
         <label className="text-xs block mb-2" style={{ color: C.steel }}>
           ספק
           <select value={importSupplier} onChange={(e) => setImportSupplier(e.target.value)} className="w-full p-2 rounded-2xl border text-sm" style={selStyle}>
@@ -8443,7 +8479,9 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
                         <span className="text-xs" style={{ color: C.steel }}> ← {m.name}</span>
                       )}
                     </span>
-                    <span className="font-bold" style={{ color: C.ink }}>{r.qty}</span>
+                    <span className="font-bold" style={{ color: C.ink }}>
+                      {r.qty} <span className="text-xs font-normal" style={{ color: C.steel }}>{m && !importUnitAll ? m.unit : (importUnit || guessImportUnit(importFile))}</span>
+                    </span>
                     <button onClick={() => setImportSkip([...importSkip, i])} title="הסר שורה" style={{ color: C.stamp, padding: "0 4px" }}>✕</button>
                   </div>
                 );
@@ -9499,7 +9537,19 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
                     ▼
                   </button>
                 </div>
-                <span className="flex-1 font-bold px-1" style={{ color: C.ink }}>{product.name}</span>
+                <div className="flex-1 px-1" style={{ minWidth: 0 }}>
+                  <div className="font-bold" style={{ color: C.ink }}>{product.name}</div>
+                  <select
+                    value={product.unit || ""}
+                    onChange={(e) => updatePendingUnit(product.id, e.target.value)}
+                    title="יחידה"
+                    className="text-xs rounded-lg"
+                    style={{ border: `1px solid ${C.kraftDark}`, background: C.kraft, color: C.steel, padding: "0 2px", marginTop: 2 }}
+                  >
+                    {!product.unit && <option value="">יחידה...</option>}
+                    {unitOptions(settings, [product.unit]).map((u) => <option key={u} value={u}>{u}</option>)}
+                  </select>
+                </div>
                 <div className="flex items-center gap-1" style={{ width: 118, justifyContent: "center" }}>
                   <button
                     onClick={() => updatePendingQty(product.id, Number(qty) - 1)}
@@ -9592,6 +9642,10 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
                   style={{ borderColor: C.kraftDark, background: C.kraft }}
                 />
                 <div className="flex gap-2">
+                  <select value={sheetPasteUnit} onChange={(e) => setSheetPasteUnit(e.target.value)} title="יחידה למוצרים חדשים"
+                    className="p-2 rounded-2xl border text-sm" style={{ borderColor: C.kraftDark, background: C.kraft }}>
+                    {unitList.map((u) => <option key={u} value={u}>{u}</option>)}
+                  </select>
                   <button onClick={addPastedToPending} className="flex-1 py-2 rounded-2xl text-sm font-bold" style={{ background: C.brand, color: "#fff" }}>הוסף להזמנה</button>
                   <button onClick={() => { setSheetPasteOpen(false); setSheetPasteText(""); }} className="px-3 py-2 rounded-2xl text-sm" style={{ background: C.kraft, color: C.ink }}>ביטול</button>
                 </div>
