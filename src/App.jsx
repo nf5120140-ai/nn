@@ -13347,6 +13347,64 @@ function renderWeeklyMenuPng({ title, subtitle, days, types, slots, weeklyMenu, 
 /* Print an HTML document: open it in a new tab showing the printable page (the user
    prints from the browser menu). This is the behaviour that worked on the user's
    device; auto-print via iframe/script was unreliable inside the installed PWA. */
+/* ---------- ליקוט לעובד שלא קורא עברית ----------
+   המנהל שולח לעובד קישור (/api/pick) – דף בלי התחברות, באנגלית או בערבית,
+   עם תמונה, כמות גדולה, ומיקום (מחסן/מקרר/מקפיא + מספר מדף + צבע מדבקה). */
+const PICK_AREAS = [["warehouse", "📦 מחסן"], ["fridge", "❄️ מקרר"], ["freezer", "🧊 מקפיא"]];
+const PICK_COLORS = [["red", "#E53935"], ["blue", "#1E88E5"], ["green", "#43A047"], ["yellow", "#FDD835"], ["orange", "#FB8C00"], ["purple", "#8E24AA"]];
+const PICK_UNIT_TR = {
+  "יח׳": ["pcs", "حبة"], "יח'": ["pcs", "حبة"], "יחידה": ["pcs", "حبة"], "קרטון": ["carton", "كرتونة"],
+  "ארגז": ["crate", "صندوق"], "שק": ["sack", "شوال"], 'ק"ג': ["kg", "كيلو"], "קג": ["kg", "كيلو"],
+  "קופסה": ["box", "علبة"], "בקבוק": ["bottle", "قزازة"], "מארז": ["pack", "باكيت"], "ליטר": ["liter", "لتر"],
+};
+/* Free Google Translate endpoint (no key). If it fails, names can be typed by hand in the product form. */
+async function translateHe(text, tl) {
+  const q = String(text || "").trim();
+  if (!q) return "";
+  const r = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=iw&tl=${tl}&dt=t&q=${encodeURIComponent(q)}`);
+  if (!r.ok) throw new Error("translate " + r.status);
+  const j = await r.json();
+  return ((j && j[0]) || []).map((x) => (x && x[0]) || "").join("").trim();
+}
+function newPickToken() {
+  const abc = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const a = new Uint8Array(22);
+  crypto.getRandomValues(a);
+  return Array.from(a, (b) => abc[b % abc.length]).join("");
+}
+/* The custom domain is blocked by the kosher filter, so links go to the vercel.app address. */
+function pickBaseUrl() {
+  const h = location.hostname;
+  return h.endsWith("vercel.app") ? location.origin : "https://nn-pied-nu.vercel.app";
+}
+const PICK_AREA_ICON = { warehouse: "📦", fridge: "❄️", freezer: "🧊" };
+const PICK_COLOR_HE = { red: "אדום", blue: "כחול", green: "ירוק", yellow: "צהוב", orange: "כתום", purple: "סגול" };
+/* Shelf stickers for printing. stickers = [{ area, color, shelf, names:[] }]
+   Big colored square + big number (what the worker sees on his phone), area icon,
+   and optionally the products that belong on that shelf. 6 stickers per A4 page. */
+function buildShelfStickersHtml(stickers) {
+  const hex = Object.fromEntries(PICK_COLORS);
+  const cards = stickers.map((st) => {
+    const bg = hex[st.color] || "#9E9E9E";
+    const fg = st.color === "yellow" ? "#111" : "#fff";
+    const names = (st.names || []).slice(0, 8).map((n) => `<div>${escapeHtml(n)}</div>`).join("") + ((st.names || []).length > 8 ? `<div>+${st.names.length - 8}</div>` : "");
+    return `<div class="st"><div class="sq" style="background:${bg};color:${fg}">${escapeHtml(st.shelf || "")}</div>
+      <div class="info"><div class="ar">${PICK_AREA_ICON[st.area] || ""}</div><div class="cl">${escapeHtml(PICK_COLOR_HE[st.color] || "")} ${escapeHtml(st.shelf || "")}</div>${names ? `<div class="nm">${names}</div>` : ""}</div></div>`;
+  }).join("");
+  return `<!doctype html><html lang="he" dir="rtl"><head><meta charset="UTF-8"><title>מדבקות מדפים</title>
+  <style>
+    @page { size: A4; margin: 8mm; }
+    body { font-family: Arial, sans-serif; margin: 0; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6mm; }
+    .st { border: 1.5px dashed #888; border-radius: 4mm; padding: 4mm; display: flex; gap: 4mm; height: 84mm; box-sizing: border-box; break-inside: avoid; }
+    .sq { width: 52mm; min-width: 52mm; height: 52mm; border-radius: 4mm; display: flex; align-items: center; justify-content: center; font-size: 34mm; font-weight: 900; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .info { flex: 1; min-width: 0; }
+    .ar { font-size: 14mm; line-height: 1; }
+    .cl { font-size: 6mm; font-weight: 700; margin: 2mm 0; }
+    .nm { font-size: 3.6mm; color: #333; line-height: 1.35; }
+  </style></head><body><div class="grid">${cards}</div><script>window.onload=()=>window.print();</script></body></html>`;
+}
+
 /* Escape text before putting it inside HTML that is written into a print window. That window shares the
    app's origin, so an unescaped name like <img onerror=...> typed by a worker would run as the manager. */
 function escapeHtml(v) {
@@ -16118,6 +16176,89 @@ function UnitRequestsAdmin({
   const [tab, setTab] = useState("pending");
   const [editing, setEditing] = useState(null); // { requestId, items, note }
   const [highlightId, setHighlightId] = useState(null);
+  const [pickBusy, setPickBusy] = useState(false);
+  const [pickLink, setPickLink] = useState(null); // { url, unitName }
+
+  /* Picking link for a worker who can't read Hebrew: translate the names (once – saved on
+     the product), take a snapshot of the list and send a link that opens without login. */
+  async function sendPickLink(items, unitName, requestId) {
+    const list = (items || []).filter((i) => Number(i.give ?? i.qty) > 0);
+    if (!list.length) return showToast("אין פריטים לליקוט");
+    const org = getActiveOrg();
+    if (!org) return showToast("לא נמצא ארגון פעיל");
+    if (pickBusy) return;
+    setPickBusy(true);
+    try {
+      const byId = new Map((products || []).map((p) => [p.id, p]));
+      const updates = new Map();
+      const out = await Promise.all(list.map(async (i) => {
+        const p = byId.get(i.productId);
+        const he = String(p?.name || i.name || "").trim();
+        let en = String(p?.nameEn || "").trim();
+        let ar = String(p?.nameAr || "").trim();
+        if (!en || !ar) {
+          try {
+            const [e1, a1] = await Promise.all([en ? en : translateHe(he, "en"), ar ? ar : translateHe(he, "ar")]);
+            en = en || e1; ar = ar || a1;
+            if (p && (en || ar)) updates.set(p.id, { nameEn: en, nameAr: ar });
+          } catch (e) { console.warn("translate failed", he, e); }
+        }
+        const unit = String(i.unit || p?.unit || "").trim();
+        let [unitEn, unitAr] = PICK_UNIT_TR[unit] || ["", ""];
+        if (unit && !unitEn) {
+          try { [unitEn, unitAr] = await Promise.all([translateHe(unit, "en"), translateHe(unit, "ar")]); } catch (e) {}
+        }
+        const img = String(p?.imageData || "");
+        return {
+          k: String(i.productId || genId()),
+          he, en, ar,
+          img: img && (!img.startsWith("data:") || img.length < 200000) ? img : "",
+          area: p?.pickArea || "",
+          shelf: String(p?.pickShelf || "").trim(),
+          color: p?.pickColor || "",
+          qty: Number(i.give ?? i.qty) || 0,
+          unit, unitEn, unitAr,
+        };
+      }));
+      if (updates.size) {
+        await persistProducts(products.map((p) => {
+          const u = updates.get(p.id);
+          return u ? { ...p, nameEn: p.nameEn || u.nameEn, nameAr: p.nameAr || u.nameAr } : p;
+        }));
+      }
+      const token = newPickToken();
+      await saveKey("pick-" + token, {
+        token, requestId: requestId || "", unitName: unitName || "",
+        createdAt: Date.now(), createdBy: currentUser?.name || "",
+        items: out, status: {}, doneAt: null,
+      });
+      if (requestId) {
+        await persistUnitRequests((l) => (l || []).map((r) => (r.id === requestId ? { ...r, pick: { token, sentAt: Date.now(), count: out.length } } : r)));
+      }
+      setPickLink({ url: `${pickBaseUrl()}/api/pick?o=${encodeURIComponent(org)}&t=${token}`, unitName });
+    } catch (e) {
+      console.error(e);
+      showToast("לא הצלחתי ליצור קישור ליקוט – בדוק חיבור לאינטרנט");
+    } finally {
+      setPickBusy(false);
+    }
+  }
+
+  const pickPanel = pickLink && (
+    <div onClick={() => setPickLink(null)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", zIndex: 1000, display: "flex", alignItems: "flex-end", justifyContent: "center" }}>
+      <div onClick={(e) => e.stopPropagation()} style={{ background: C.paper || "#fff", width: "100%", maxWidth: 480, borderRadius: "22px 22px 0 0", padding: 18 }}>
+        <div className="wh-display font-bold mb-1" style={{ color: C.ink }}>🌍 קישור ליקוט לעובד</div>
+        <p className="text-xs mb-3" style={{ color: C.steel }}>העובד פותח את הקישור בטלפון – בלי התחברות – ורואה את הרשימה באנגלית או בערבית, עם תמונות ומיקום. כשהוא מסיים תקבל התראה, ופריטים שלא מצא יסומנו אצלך.</p>
+        <div dir="ltr" className="text-xs p-2 rounded-xl mb-3" style={{ background: C.kraft, color: C.ink, wordBreak: "break-all" }}>{pickLink.url}</div>
+        <div className="flex gap-2">
+          <button onClick={() => window.open(`https://wa.me/?text=${encodeURIComponent(`🧺 Picking list · قائمة الطلبات\n${pickLink.url}`)}`, "_blank")} className="flex-1 py-2.5 rounded-2xl font-bold text-sm" style={{ background: "#25D366", color: "#fff" }}>💬 וואטסאפ</button>
+          <button onClick={async () => { try { await navigator.clipboard.writeText(pickLink.url); showToast("הקישור הועתק"); } catch (e) { showToast("לא הצלחתי להעתיק"); } }} className="flex-1 py-2.5 rounded-2xl font-bold text-sm" style={{ background: C.kraft, color: C.ink, border: `1px solid ${C.kraftDark}` }}>📋 העתק</button>
+          <button onClick={() => window.open(pickLink.url, "_blank")} className="flex-1 py-2.5 rounded-2xl font-bold text-sm" style={{ background: C.brand, color: "#fff" }}>👁️ פתח</button>
+        </div>
+        <button onClick={() => setPickLink(null)} className="w-full mt-2 py-2 text-sm font-bold" style={{ color: C.steel }}>סגור</button>
+      </div>
+    </div>
+  );
 
   // Opened from a notification about a specific request: switch to its tab,
   // scroll to it and highlight it for a few seconds.
@@ -16271,7 +16412,7 @@ function UnitRequestsAdmin({
       weekOf: r.weekOf,
       reopened: !!r.reopened,
       priorIssued: r.priorIssued || [],
-      items: (r.items || []).map((i) => ({ ...i, give: r.reopened ? 0 : Math.min(i.qty, stockOf(i.productId)) })),
+      items: (r.items || []).map((i) => ({ ...i, give: r.reopened || (r.pick?.missingKeys || []).includes(String(i.productId)) ? 0 : Math.min(i.qty, stockOf(i.productId)) })),
       note: r.managerNote || "",
       itemsSig: JSON.stringify((r.items || []).map((i) => [i.productId, i.qty, i.unit])),
     });
@@ -16453,6 +16594,7 @@ function UnitRequestsAdmin({
 
     return (
       <div>
+        {pickPanel}
         <button onClick={() => setEditing(null)} className="mb-3 text-sm font-bold" style={{ color: C.accent }}>
           ← חזרה לרשימה
         </button>
@@ -16644,6 +16786,7 @@ function UnitRequestsAdmin({
                 {ic(C.mustard, "✉️", "SMS", () => sendListSms(editing.items, editing.unitName, editing.weekOf), true)}
                 {ic(C.steel, "📧", "מייל", () => sendListEmail(editing.items, editing.unitName, editing.weekOf))}
                 {ic(C.accent, "🖨️", "הדפס", () => printList(editing.items, editing.unitName, editing.weekOf))}
+                {ic(C.brand, pickBusy ? "⏳" : "🌍", "לעובד EN/عربي", () => sendPickLink(editing.items, editing.unitName, editing.requestId))}
               </>
             );
           })()}
@@ -16680,6 +16823,7 @@ function UnitRequestsAdmin({
 
   return (
     <div>
+      {pickPanel}
       <h2 className="wh-display font-black text-lg mb-1" style={{ color: C.ink }}>בקשות מהמחסן</h2>
       <p className="text-xs mb-3" style={{ color: C.steel }}>
         בקשות שיחידות (מעון וכו') שלחו. אישור מנפיק מהמלאי שלך ומוריד את הכמות.
@@ -16758,6 +16902,13 @@ function UnitRequestsAdmin({
                       <span style={{ color: C.mustard }}> · המלאי לא שונה</span>
                     )}
                   </div>
+                  {r.pick && (
+                    <div className="text-xs font-bold mt-0.5" style={{ color: r.pick.doneAt ? (r.pick.missing?.length ? C.stamp : C.sage) : C.accent }}>
+                      {r.pick.doneAt
+                        ? `🌍 העובד סיים ליקוט${r.pick.missing?.length ? ` · לא מצא: ${r.pick.missing.join(", ")}` : " · הכל נמצא ✓"}`
+                        : "🌍 נשלח לעובד – בליקוט"}
+                    </div>
+                  )}
                 </div>
                 {r.status === "submitted" ? (
                   <div className="flex flex-col gap-1.5">
@@ -16802,6 +16953,13 @@ function UnitRequestsAdmin({
                           style={{ background: C.accent, color: "#fff" }}
                         >
                           🖨️ הדפס
+                        </button>
+                        <button
+                          onClick={() => sendPickLink(r.issuedItems || r.items || [], r.unitName, r.id)}
+                          className="px-3 py-1 rounded-2xl font-bold text-xs"
+                          style={{ background: C.brand, color: "#fff" }}
+                        >
+                          🌍
                         </button>
                       </div>
                     )}
@@ -18474,7 +18632,7 @@ function ProductsAdmin({ products, persistProducts, showToast, settings, persist
     await persistCategories(next);
   }
 
-  const empty = { name: "", orderName: "", barcode: "", quantity: 0, threshold: 1, price: 0, unit: "יח׳", unitsPerCarton: 0, weeklyUsage: 0, category: "", supplierId: "", unitVisible: true, imageData: null, altUnit: "", altBaseQty: 1, altEqualsQty: 0, printNote: "" };
+  const empty = { name: "", orderName: "", barcode: "", quantity: 0, threshold: 1, price: 0, unit: "יח׳", unitsPerCarton: 0, weeklyUsage: 0, category: "", supplierId: "", unitVisible: true, imageData: null, altUnit: "", altBaseQty: 1, altEqualsQty: 0, printNote: "", nameEn: "", nameAr: "", pickArea: "", pickShelf: "", pickColor: "" };
   const [form, setForm] = useState(empty);
   const [editingId, setEditingId] = useState(null);
   const [scanningBarcode, setScanningBarcode] = useState(false);
@@ -18493,6 +18651,36 @@ function ProductsAdmin({ products, persistProducts, showToast, settings, persist
   const [visFilter, setVisFilter] = useState("all"); // all | open | hidden
   const [selectedIds, setSelectedIds] = useState([]);
   const [bulkThreshold, setBulkThreshold] = useState("");
+  const [bulkLoc, setBulkLoc] = useState({ area: "", shelf: "", color: "" });
+  async function applyBulkLocation() {
+    if (selectedIds.length === 0) return showToast("בחר לפחות מוצר אחד");
+    if (!bulkLoc.area && !bulkLoc.shelf && !bulkLoc.color) return showToast("בחר מקום, צבע או מספר מדף");
+    await persistProducts(products.map((p) => (selectedIds.includes(p.id) ? { ...p, pickArea: bulkLoc.area, pickShelf: bulkLoc.shelf.trim(), pickColor: bulkLoc.color } : p)));
+    showToast(`${selectedIds.length} מוצרים שויכו למדף`);
+    setSelectedIds([]);
+  }
+  /* Print one sticker per shelf that has products on it (with the product names). */
+  function printUsedShelfStickers() {
+    const groups = new Map();
+    products.forEach((p) => {
+      if (!p.pickColor && !p.pickShelf) return;
+      const key = [p.pickArea || "", p.pickColor || "", String(p.pickShelf || "").trim()].join("|");
+      if (!groups.has(key)) groups.set(key, { area: p.pickArea || "", color: p.pickColor || "", shelf: String(p.pickShelf || "").trim(), names: [] });
+      groups.get(key).names.push(p.name);
+    });
+    const order = ["warehouse", "fridge", "freezer", ""];
+    const list = [...groups.values()].sort((a, b) => order.indexOf(a.area) - order.indexOf(b.area) || a.color.localeCompare(b.color) || String(a.shelf).localeCompare(String(b.shelf), undefined, { numeric: true }));
+    if (!list.length) return showToast("עוד לא שויכו מוצרים למדפים – סמן מוצרים ושייך מיקום");
+    printHtmlDoc(buildShelfStickersHtml(list), () => showToast("הדפדפן חסם את ההדפסה – אשר חלונות קופצים ונסה שוב"));
+  }
+  /* Blank numbered stickers: every color, numbers 1..N. */
+  function printBlankShelfStickers() {
+    const n = Number(window.prompt("כמה מספרים לכל צבע? (6 צבעים, 6 מדבקות בעמוד)", "10"));
+    if (!n || n < 1) return;
+    const list = [];
+    PICK_COLORS.forEach(([color]) => { for (let i = 1; i <= Math.min(n, 60); i++) list.push({ area: "", color, shelf: String(i), names: [] }); });
+    printHtmlDoc(buildShelfStickersHtml(list), () => showToast("הדפדפן חסם את ההדפסה – אשר חלונות קופצים ונסה שוב"));
+  }
   const [bulkCategory, setBulkCategory] = useState("");
   const [bulkSupplier, setBulkSupplier] = useState("");
   const [photoBusy, setPhotoBusy] = useState(false);
@@ -19037,6 +19225,45 @@ function ProductsAdmin({ products, persistProducts, showToast, settings, persist
             </p>
           )}
         </div>
+        <div className="p-3 rounded-2xl" style={{ background: C.paper, border: `1px dashed ${C.kraftDark}` }}>
+          <div className="text-xs font-bold mb-2" style={{ color: C.ink }}>🌍 ליקוט לעובד שלא קורא עברית (אופציונלי)</div>
+          <div className="flex gap-1.5 mb-1.5">
+            <input dir="ltr" placeholder="English name" value={form.nameEn || ""} onChange={(e) => setForm({ ...form, nameEn: e.target.value })} className="p-2 rounded-2xl border flex-1" style={{ borderColor: C.kraftDark, minWidth: 0 }} />
+            <input dir="rtl" placeholder="الاسم بالعربي" value={form.nameAr || ""} onChange={(e) => setForm({ ...form, nameAr: e.target.value })} className="p-2 rounded-2xl border flex-1" style={{ borderColor: C.kraftDark, minWidth: 0 }} />
+          </div>
+          <button
+            type="button"
+            onClick={async () => {
+              if (!form.name.trim()) return showToast("קודם יש להזין שם מוצר");
+              try {
+                const [en, ar] = await Promise.all([translateHe(form.name, "en"), translateHe(form.name, "ar")]);
+                setForm((f) => ({ ...f, nameEn: en || f.nameEn, nameAr: ar || f.nameAr }));
+              } catch (e) {
+                showToast("התרגום האוטומטי לא זמין כרגע – אפשר להקליד ידנית");
+              }
+            }}
+            className="text-xs font-bold px-3 py-1.5 rounded-2xl mb-2"
+            style={{ background: C.kraft, color: C.ink, border: `1px solid ${C.kraftDark}` }}
+          >
+            🌐 תרגם אוטומטית
+          </button>
+          <label className="text-xs block mb-1" style={{ color: C.steel }}>איפה המוצר נמצא</label>
+          <div className="flex gap-1.5 flex-wrap mb-2">
+            {PICK_AREAS.map(([id, label]) => (
+              <button type="button" key={id} onClick={() => setForm({ ...form, pickArea: form.pickArea === id ? "" : id })} className="px-3 py-1.5 rounded-2xl text-sm font-bold" style={{ background: form.pickArea === id ? C.brand : C.kraft, color: form.pickArea === id ? "#fff" : C.ink, border: `1px solid ${C.kraftDark}` }}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <label className="text-xs block mb-1" style={{ color: C.steel }}>מספר מדף + צבע המדבקה על המדף</label>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <input placeholder="3" value={form.pickShelf || ""} onChange={(e) => setForm({ ...form, pickShelf: e.target.value })} className="p-2 rounded-2xl border text-center" style={{ borderColor: C.kraftDark, width: 64 }} />
+            {PICK_COLORS.map(([id, hex]) => (
+              <button type="button" key={id} title={id} onClick={() => setForm({ ...form, pickColor: form.pickColor === id ? "" : id })} style={{ width: 30, height: 30, borderRadius: 8, background: hex, border: form.pickColor === id ? `3px solid ${C.ink}` : "2px solid #fff", boxShadow: "0 1px 4px rgba(0,0,0,0.25)" }} />
+            ))}
+          </div>
+          <p className="text-xs mt-2" style={{ color: C.steel }}>מדביקים על המדף מדבקה בצבע הזה עם המספר – והעובד רואה בטלפון את אותו ריבוע צבעוני.</p>
+        </div>
         <div>
           <label className="text-xs font-bold block mb-1" style={{ color: C.steel }}>צריכה שבועית (למעקב הזמנות)</label>
           <input type="number" placeholder={`כמה ${form.unit || "יח׳"} נגמר כל שבוע`} value={form.weeklyUsage || ""} onChange={(e) => setForm({ ...form, weeklyUsage: Number(e.target.value) })} className="p-2 rounded-2xl border w-full" style={{ borderColor: C.kraftDark }} />
@@ -19165,6 +19392,15 @@ function ProductsAdmin({ products, persistProducts, showToast, settings, persist
       </ShelfTag>
       </div>
 
+      <div className="flex gap-2 mb-3">
+        <button onClick={printUsedShelfStickers} className="flex-1 py-2 rounded-2xl text-xs font-bold" style={{ background: C.brand, color: "#fff" }}>
+          🏷️ מדבקות למדפים (עם המוצרים)
+        </button>
+        <button onClick={printBlankShelfStickers} className="flex-1 py-2 rounded-2xl text-xs font-bold" style={{ background: C.kraft, color: C.ink, border: `1px solid ${C.kraftDark}` }}>
+          🏷️ מדבקות ריקות ממוספרות
+        </button>
+      </div>
+
       <input
         value={adminSearch}
         onChange={(e) => setAdminSearch(e.target.value)}
@@ -19230,6 +19466,21 @@ function ProductsAdmin({ products, persistProducts, showToast, settings, persist
               שייך ספק
             </button>
           </div>
+          <div className="p-2 rounded-2xl mb-2" style={{ background: C.paper, border: `1px dashed ${C.kraftDark}` }}>
+            <div className="text-xs font-bold mb-1.5" style={{ color: C.ink }}>📍 שייך למדף (לליקוט)</div>
+            <div className="flex gap-1.5 flex-wrap mb-1.5">
+              {PICK_AREAS.map(([id, label]) => (
+                <button key={id} onClick={() => setBulkLoc((b) => ({ ...b, area: b.area === id ? "" : id }))} className="px-2.5 py-1 rounded-2xl text-xs font-bold" style={{ background: bulkLoc.area === id ? C.brand : C.kraft, color: bulkLoc.area === id ? "#fff" : C.ink, border: `1px solid ${C.kraftDark}` }}>{label}</button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <input placeholder="מדף" value={bulkLoc.shelf} onChange={(e) => setBulkLoc((b) => ({ ...b, shelf: e.target.value }))} className="p-1.5 rounded-xl border text-center text-sm" style={{ borderColor: C.kraftDark, width: 56 }} />
+              {PICK_COLORS.map(([id, hex]) => (
+                <button key={id} title={PICK_COLOR_HE[id]} onClick={() => setBulkLoc((b) => ({ ...b, color: b.color === id ? "" : id }))} style={{ width: 26, height: 26, borderRadius: 7, background: hex, border: bulkLoc.color === id ? `3px solid ${C.ink}` : "2px solid #fff", boxShadow: "0 1px 3px rgba(0,0,0,0.25)" }} />
+              ))}
+              <button onClick={applyBulkLocation} className="px-3 py-1.5 rounded-2xl font-bold text-xs mr-auto" style={{ background: C.accent, color: "#fff" }}>שייך מיקום</button>
+            </div>
+          </div>
           <div className="flex gap-2 mb-2">
             <button onClick={() => applyBulkVisibility(true)} className="flex-1 py-2 rounded-2xl font-bold text-sm" style={{ background: C.sage, color: "#fff" }}>
               👁️ פתח להזמנת יחידות
@@ -19292,6 +19543,11 @@ function ProductsAdmin({ products, persistProducts, showToast, settings, persist
                         >
                           {openToUnits ? "👁️ פתוח ליחידות" : "🚫 מוסתר"}
                         </span>
+                        {(p.pickColor || p.pickShelf) && (
+                          <span className="text-[11px] font-black px-1.5 py-0.5 rounded-md whitespace-nowrap" title="מיקום במחסן" style={{ background: Object.fromEntries(PICK_COLORS)[p.pickColor] || C.steel, color: p.pickColor === "yellow" ? "#111" : "#fff" }}>
+                            {PICK_AREA_ICON[p.pickArea] || ""}{p.pickShelf || ""}
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs" style={{ color: C.steel }}>₪{Number(p.price).toFixed(2)} · {p.quantity} {p.unit} · סף: {p.threshold}</div>
                     </div>
