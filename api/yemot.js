@@ -11,6 +11,13 @@
          כל פעולה נרשמת ביומן "טלפון" במסך ניהול החדרים, והבחור מסומן ☎️ בטבלאות עד שמסמנים "נבדק".
      3 - סטטוס התקלות שדיווחתי
      4 - לצוות בלבד: הקראת התקלות הפתוחות
+     5 - לצוות בלבד: בקשה מהמחסן (לפי הטלפון של המשתמש באפליקציה):
+           1 שליחת הרשימה הקבועה עם הכמויות הקבועות
+           2 מעבר על הרשימה הקבועה והקשת כמות לכל מוצר (0 = דילוג)
+           3 בלי הרשימה הקבועה
+         ואז אפשר להוסיף מוצרים שלא ברשימה: מקליטים את שם המוצר, ג'מיני מוצא אותו במלאי, ומקישים כמות.
+         לפני השליחה הבקשה מוקראת לאישור. היא נכנסת ל"בקשות מהמחסן" כבקשה שנשלחה, עם התראה למנהלים.
+     מספר של המעון שרשום גם כמשתמש באפליקציה: 1 דיווח תקלה, 2 בקשה מהמחסן.
 
    משתני סביבה ב-Vercel (Settings → Environment Variables):
      SUPABASE_URL               https://axkgksyoaysvhthbxoee.supabase.co
@@ -59,6 +66,9 @@ const KEYS = {
   ivrReports: "ivr-report-log",   // מי דיווח תקלה מתי (להגבלה של פעם בשבוע)
   ivrCache: "ivr-cache",          // תמלולים זמניים בתוך שיחה
   maonPhones: "ivr-maon-phones",
+  products: "kitchen-products",
+  unitRequests: "kitchen-unit-requests",
+  unitTemplates: "kitchen-unit-templates", // הרשימה הקבועה של כל משתמש: { [userId]: [{ productId, qty, unit, name, custom }] }
   locations: "kitchen-locations",  // המיקומים של האפליקציה – הכיתות של המעון הן הקבוצה שבשמה "מעון"  // מספרי המעון: [{ id, name, phone, active }] – מנוהל באפליקציה (ניהול חדרים ← טלפון)
 };
 
@@ -183,22 +193,35 @@ async function handle(q) {
 
   // מספר של המעון – ישר לדיווח תקלה במעון (משימה מסומנת "מעון", בלי חדר ובלי הגבלה שבועית)
   const maon = known ? (maonList || []).find((m) => m && m.active !== false && normPhone(m.phone) === phone) : null;
-  if (maon) return report(q, { phone, staff, roomMgr, callerName: maon.name || callerName, profiles, maon });
+  if (maon) {
+    // אם המספר של המעון רשום גם כמשתמש באפליקציה – אפשר גם בקשה מהמחסן
+    if (staff) {
+      const mm = lastVal(q, "MMenu");
+      if (mm.val === "2") return warehouse(q, { phone, staff, profiles });
+      if (mm.val !== "1") {
+        if (q.hangup === "yes") return "noop=hangup";
+        if (mm.idx >= 2) return end("לא התקבלה בחירה", "להתראות");
+        return ask(say(mm.idx < 0 ? `שלום ${maon.name || ""}` : "", "לדיווח תקלה הקישו 1", "לבקשה מהמחסן הקישו 2"), mm.nextName, { allowed: "12" });
+      }
+    }
+    return report(q, { phone, staff, roomMgr, callerName: maon.name || callerName, profiles, maon });
+  }
 
   // 2 פתוח לכולם אבל דורש קוד; מוקרא רק לצוות
-  const allowed = staff ? "1234" : "123";
+  const allowed = staff ? "12345" : "123";
   const menu = lastVal(q, "Menu");
   if (!menu.val || !allowed.includes(menu.val)) {
     if (q.hangup === "yes") return "noop=hangup";
     if (menu.idx >= 2) return end("לא התקבלה בחירה", "להתראות");
     const hello = menu.idx < 0 ? (callerName ? `שלום ${callerName}` : "שלום") : "";
     return ask(
-      say(hello, "לדיווח תקלה הקישו 1", staff ? "לחדרים הקישו 2" : "", "לסטטוס תקלה הקישו 3", staff ? "לתקלות הפתוחות הקישו 4" : ""),
+      say(hello, "לדיווח תקלה הקישו 1", staff ? "לחדרים הקישו 2" : "", "לסטטוס תקלה הקישו 3", staff ? "לתקלות הפתוחות הקישו 4" : "", staff ? "לבקשה מהמחסן הקישו 5" : ""),
       menu.nextName, { allowed }
     );
   }
 
   if (menu.val === "1") return report(q, { phone, staff, roomMgr, callerName, profiles });
+  if (menu.val === "5" && staff) return warehouse(q, { phone, staff, profiles });
   if (q.hangup === "yes") return "noop=hangup";
   if (menu.val === "2") return roomsMenu(q, { phone, students, profiles, auth, staff, roomMgr, callerName });
   if (menu.val === "3") return status(phone);
@@ -516,6 +539,7 @@ async function roomsMenu(q, { phone, students, profiles, auth, staff, roomMgr, c
   // אחראי חדרים מדווח תקלה / שומע תקלות פתוחות מתוך תפריט החדרים
   if (m.val === "3") return report(q, { phone, staff, roomMgr: roomMgr || who, callerName: callerName || who.name, profiles });
   if (m.val === "4" && staff) return hung ? "noop=hangup" : playOpen();
+  if (m.val === "5" && staff) return warehouse(q, { phone, staff, profiles });
   if (hung) return "noop=hangup";
   if (m.idx >= 5) return end("להתראות");
   if (m.val === "1") {
@@ -528,8 +552,8 @@ async function roomsMenu(q, { phone, students, profiles, auth, staff, roomMgr, c
     ];
     return ask(say(...lines, "לשיבוץ בחור הקישו 2", "לשמיעה חוזרת הקישו 1"), m.nextName, { allowed: "12", timeout: 15 });
   }
-  const keys = staff ? "1234" : "123";
-  return ask(say("לחדרים פנויים הקישו 1", "לשיבוץ בחור הקישו 2", "לדיווח תקלה הקישו 3", staff ? "לתקלות הפתוחות הקישו 4" : ""), m.nextName, { allowed: keys });
+  const keys = staff ? "12345" : "123";
+  return ask(say("לחדרים פנויים הקישו 1", "לשיבוץ בחור הקישו 2", "לדיווח תקלה הקישו 3", staff ? "לתקלות הפתוחות הקישו 4" : "", staff ? "לבקשה מהמחסן הקישו 5" : ""), m.nextName, { allowed: keys });
 }
 
 /** שיבוץ בחור: חדר ← טלפון הבחור (אם הוא כבר ברשימה) או הקלטת השם ← אישור ← שמירה */
@@ -673,6 +697,183 @@ async function playOpen() {
   });
   parts.push("t-" + clean("סוף הרשימה"));
   return "id_list_message=" + parts.join(".");
+}
+
+/* ---------- 5: בקשה מהמחסן ---------- */
+// יחידה להקראה: "יח׳" לא מוקרא, ק"ג נאמר "קילו"
+const unitSay = (u) => {
+  const s = String(u || "").trim();
+  if (!s || /^יח/.test(s)) return "";
+  if (/^ק["״]?ג$/.test(s)) return "קילו";
+  return s;
+};
+const qtySay = (n, u) => `${n} ${unitSay(u)}`.trim();
+const productPrompt = (names) => "זו הקלטה טלפונית קצרה בעברית (איכות נמוכה) שבה איש צוות בישיבה מבקש מוצר מהמחסן (מזון, שתייה, חומרי ניקוי, כלים חד פעמיים וכדומה). "
+  + (names && names.length ? "אלה המוצרים שיש במחסן: " + names.join(" | ") + ". " : "")
+  + "ענה בדיוק בשתי שורות, בלי שום דבר נוסף:\n"
+  + "נאמר: <שם המוצר כפי שנאמר, בלי הכמות>\n"
+  + "מוצר: <השם המדויק מהרשימה אם המוצר שנאמר הוא אחד מהם, גם אם לא נשמע מושלם; אחרת ריק>\n"
+  + "אל תבחר מוצר מהרשימה אם הוא לא באמת מה שנאמר. אם לא נאמר כלום כתוב: נאמר: ריק";
+/** תאריך יום ראשון של השבוע (YYYY-MM-DD, שעון ישראל) – כמו weekOf באפליקציה */
+const weekOfIso = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Jerusalem", year: "numeric", month: "2-digit", day: "2-digit" })
+  .format(new Date(weekStart() + 3600e3));
+
+async function warehouse(q, { phone, staff, profiles }) {
+  const hung = q.hangup === "yes";
+  const callId = String(q.ApiCallId || "");
+  const who = staff.display_name || "איש צוות";
+  const [rawProducts, templates] = await Promise.all([loadKey(KEYS.products, []), loadKey(KEYS.unitTemplates, {})]);
+  const products = (rawProducts || []).filter((p) => p && p.name);
+  const byId = new Map(products.map((p) => [p.id, p]));
+  const isCustom = (t) => !!(t && (t.custom || String(t.productId || "").startsWith("custom-")));
+  const tpl = ((templates || {})[staff.id] || []).filter((t) => t && (isCustom(t) ? t.name : byId.has(t.productId) || t.name));
+  const tName = (t) => (!isCustom(t) && byId.get(t.productId)?.name) || t.name || "מוצר";
+  const tUnit = (t) => t.unit || (!isCustom(t) && byId.get(t.productId)?.unit) || "";
+
+  // הבקשה כבר נשלחה בשיחה הזו (ימות שלחה שוב את אותה בקשה)
+  if (callId) {
+    const sent = ((await loadKey(KEYS.unitRequests, [])) || []).find((r) => r && r.ivrCallId === callId);
+    if (sent) return hung ? "noop=hangup" : end("הבקשה נשלחה למחסן", "תודה ולהתראות");
+  }
+
+  // שלב 1: איך עובדים עם הרשימה הקבועה
+  let mode = "3";
+  if (tpl.length) {
+    const m = lastVal(q, "WMode");
+    if (!m.val || !"123".includes(m.val)) {
+      if (hung) return "noop=hangup";
+      if (m.idx >= 2) return end("לא התקבלה בחירה", "להתראות");
+      return ask(say(m.idx < 0 ? "בקשה מהמחסן" : "", `ברשימה הקבועה שלך ${tpl.length} מוצרים`,
+        "לשליחת הרשימה הקבועה עם הכמויות הקבועות הקישו 1", "לבחירת כמות לכל מוצר ברשימה הקישו 2", "לבקשה בלי הרשימה הקבועה הקישו 3"),
+        m.nextName, { allowed: "123", timeout: 15 });
+    }
+    mode = m.val;
+  }
+
+  const items = [];
+  const itemKey = (it) => (it.custom ? "c:" + nameKey(it.name) : it.productId);
+  const addItem = (it) => {
+    const ex = items.find((x) => itemKey(x) === itemKey(it));
+    if (ex) ex.qty += it.qty; else items.push(it);
+  };
+  const fromTpl = (t, qty) => (isCustom(t)
+    ? { productId: t.productId, name: tName(t), unit: tUnit(t), qty, custom: true }
+    : { productId: t.productId, name: tName(t), unit: tUnit(t), qty });
+
+  if (mode === "1") tpl.forEach((t) => { const n = Number(t.qty) || 0; if (n > 0) addItem(fromTpl(t, n)); });
+  if (mode === "2") {
+    for (let i = 0; i < tpl.length; i++) {
+      const v = lastVal(q, `WQ${i}`);
+      if (v.val === undefined || !/^\d{1,3}$/.test(v.val)) {
+        if (hung) return "noop=hangup";
+        if (v.idx >= 2) return end("לא התקבלה כמות", "הבקשה לא נשלחה", "להתראות");
+        const t = tpl[i];
+        const def = Number(t.qty) || 0;
+        return ask(say(
+          i === 0 && v.idx < 0 ? "אחרי כל מוצר הקישו כמות וסולמית ולדילוג אפס וסולמית" : "",
+          v.val !== undefined ? "הכמות לא תקינה" : "",
+          tName(t), def ? `בקבוע ${qtySay(def, tUnit(t))}` : "",
+        ), v.nextName, { max: 3, timeout: 20 });
+      }
+      const n = Number(v.val);
+      if (n > 0) addItem(fromTpl(tpl[i], n));
+    }
+  }
+
+  // שלב 2: הוספת מוצרים שלא ברשימה – הקלטה ← ג'מיני מוצא במלאי ← כמות
+  const countTxt = (n) => (n === 1 ? "מוצר אחד" : `${n} מוצרים`);
+  let note = mode === "1" ? `${countTxt(items.length)} מהרשימה הקבועה` : mode === "2" ? (items.length ? `נבחרו ${countTxt(items.length)}` : "לא נבחרו מוצרים מהרשימה") : "";
+  for (let k = 0; k < 15; k++) {
+    if (!(mode === "3" && k === 0)) {
+      const c = lastVal(q, `WA${k}`);
+      if (!c.val || !"12".includes(c.val)) {
+        if (hung) return "noop=hangup";
+        if (c.idx >= 2) break;
+        return ask(say(c.idx < 0 ? note : "", "להוספת מוצר שלא ברשימה הקישו 1", items.length ? "לסיום ושליחת הבקשה הקישו 2" : "לסיום הקישו 2"),
+          c.nextName, { allowed: "12", timeout: 15 });
+      }
+      if (c.val === "2") break;
+    }
+    const r = lastVal(q, `WR${k}`);
+    const file = recFile(q, "W", k);
+    if (noRec(r.val)) {
+      if (hung) return "noop=hangup";
+      if (r.idx >= 1) { note = "לא התקבלה הקלטה"; continue; }
+      const pre = mode === "3" && k === 0 ? (tpl.length ? "" : "בקשה מהמחסן") : "";
+      return `read=${say(pre, "אחרי הצליל אמרו את שם המוצר ובסיום הקישו סולמית")}=${r.nextName},no,record,${extPath(q)},${file},no,yes,no,1,15`;
+    }
+    const recPath = recPathOf(q, r.val, file);
+    const t = await cachedTranscribe(q, `WR${k}`, recPath, productPrompt(products.map((p) => String(p.name).replace(/\|/g, " ")).slice(0, 800)));
+    const txt = String(t.text || "");
+    const said = ((txt.match(/נאמר\s*:\s*(.*?)\s*(?:מוצר\s*:|$)/) || [])[1] || "").replace(/[^֐-׿a-zA-Z0-9\s"'׳״%]/g, " ").replace(/\s+/g, " ").trim().slice(0, 50);
+    const picked = ((txt.match(/מוצר\s*:\s*(.*)$/) || [])[1] || "").trim();
+    if (!said || said === "ריק") {
+      if (t.err) console.error("product transcribe:", t.err, recPath);
+      note = "לא הצלחנו לזהות את המוצר";
+      continue;
+    }
+    // המוצר במלאי: השם שג'מיני בחר מהרשימה, ואם לא – התאמה לפי מה שנאמר
+    let prod = picked && picked !== "ריק" ? products.find((p) => nameKey(p.name) === nameKey(picked)) : null;
+    if (!prod) prod = products.find((p) => nameKey(p.name) === nameKey(said)) || null;
+    if (!prod && nameKey(said).length >= 3) {
+      const part = products.filter((p) => nameKey(p.name).includes(nameKey(said)) || nameKey(said).includes(nameKey(p.name)));
+      if (part.length === 1) prod = part[0];
+    }
+    const name = prod ? prod.name : said;
+    const unit = prod ? prod.unit || "" : "";
+    const v = lastVal(q, `WAQ${k}`);
+    if (v.val === undefined || !/^\d{1,3}$/.test(v.val)) {
+      if (hung) return "noop=hangup";
+      if (v.idx >= 2) { note = "המוצר לא נוסף"; continue; }
+      const stock = prod ? Number(prod.quantity) || 0 : 0;
+      const intro = prod
+        ? [`נמצא ${prod.name}`, stock > 0 ? `במלאי יש ${qtySay(stock, unit)}` : "במלאי אין כרגע", "הקישו כמות וסולמית", "אם זה לא המוצר הקישו אפס וסולמית"]
+        : [`${said} לא נמצא במלאי`, "הוא יירשם כמו שנאמר", "הקישו כמות וסולמית", "לביטול הקישו אפס וסולמית"];
+      return ask(say(v.val !== undefined ? "הכמות לא תקינה" : "", ...intro), v.nextName, { max: 3, timeout: 20 });
+    }
+    const n = Number(v.val);
+    if (n > 0) {
+      addItem(prod ? { productId: prod.id, name, unit, qty: n } : { productId: "custom-" + genId(), name, unit: "", qty: n, custom: true });
+      note = `נוסף ${qtySay(n, unit)} ${name}`;
+    } else note = "המוצר לא נוסף";
+  }
+
+  // שלב 3: הקראת הבקשה ואישור
+  if (!items.length) return hung ? "noop=hangup" : end("הבקשה ריקה ולא נשלחה", "להתראות");
+  const s = lastVal(q, "WSend");
+  if (s.val !== "1") {
+    if (hung) return "noop=hangup";
+    if (s.val === "2") return end("הבקשה בוטלה", "להתראות");
+    if (s.idx >= 3) return end("הבקשה לא נשלחה", "להתראות");
+    const lines = items.slice(0, 25).map((it) => `${qtySay(it.qty, it.unit)} ${it.name}`);
+    return ask(say(`בבקשה ${countTxt(items.length)}`, ...lines,
+      items.length > 25 ? `ועוד ${items.length - 25} מוצרים` : "",
+      "לשליחה למחסן הקישו 1", "לביטול הקישו 2", "לשמיעה חוזרת הקישו 3"), s.nextName, { allowed: "123", timeout: 15 });
+  }
+
+  // שמירה (גם אם ניתקו מיד אחרי האישור) – בלי כפילות לאותה שיחה
+  const list = (await loadKey(KEYS.unitRequests, [])) || [];
+  if (callId && list.some((r) => r && r.ivrCallId === callId)) return hung ? "noop=hangup" : end("הבקשה נשלחה למחסן", "תודה ולהתראות");
+  const now = Date.now();
+  const req = {
+    id: genId(),
+    unitId: staff.id,
+    unitName: who,
+    weekOf: weekOfIso(),
+    status: "submitted",
+    createdAt: now,
+    submittedAt: now,
+    updatedAt: now,
+    items,
+    note: "☎️ נשלח בטלפון",
+    source: "ivr",
+    ivrCallId: callId,
+    callerPhone: phone,
+  };
+  await saveKey(KEYS.unitRequests, [...list, req]);
+  await notifyManagers(profiles, `🧺 ${who} שלח בקשה בטלפון (${items.length} מוצרים) - ממתינה לאישורך`,
+    { tab: "admin", section: "unitrequests", requestId: req.id }, `/?tab=admin&section=unitrequests&requestId=${req.id}&org=${ORG}`);
+  return hung ? "noop=hangup" : end("הבקשה נשלחה למחסן", "תודה ולהתראות");
 }
 
 /* ---------- Vercel handler ---------- */
