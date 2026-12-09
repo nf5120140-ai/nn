@@ -354,10 +354,8 @@ function PullPart({ C, card, btn, students, rooms, currentUser, loadKey, saveKey
   }
 
   /* ---------- מסך ההשוואה ---------- */
-  // Rendered as a plain function (not <Row/>): a component defined inside this one is a
-  // NEW type on every render, so React rebuilt every row on each tap and the page jumped.
-  const renderRow = (x) => (
-    <div key={x.id} className="p-3 mb-2" style={{ borderRadius: 14, background: C.paper, border: `1px solid ${pick[x.id] ? C.brand : C.kraftDark}` }}>
+  const Row = ({ x }) => (
+    <div className="p-3 mb-2" style={{ borderRadius: 14, background: C.paper, border: `1px solid ${pick[x.id] ? C.brand : C.kraftDark}` }}>
       <div className="text-sm font-bold mb-1">{x.s.name}{x.s.room ? ` · חדר ${x.s.room}` : ""}</div>
       <div className="text-sm mb-2">
         בישיבוס: <b>{x.from || "ריק"}</b> · באלפון: <b>{x.to || "ריק"}</b>
@@ -366,8 +364,8 @@ function PullPart({ C, card, btn, students, rooms, currentUser, loadKey, saveKey
       </div>
       {x.patch && (
         <div className="flex gap-2">
-          <button type="button" className="flex-1 py-1.5 text-xs font-bold" style={btn(!pick[x.id])} onClick={() => setPick((p) => ({ ...p, [x.id]: false }))}>השאר כמו בישיבוס</button>
-          <button type="button" className="flex-1 py-1.5 text-xs font-bold" style={btn(!!pick[x.id])} onClick={() => setPick((p) => ({ ...p, [x.id]: true }))}>שנה ל"{x.to || "ללא חדר"}"</button>
+          <button className="flex-1 py-1.5 text-xs font-bold" style={btn(!pick[x.id])} onClick={() => setPick((p) => ({ ...p, [x.id]: false }))}>השאר כמו בישיבוס</button>
+          <button className="flex-1 py-1.5 text-xs font-bold" style={btn(!!pick[x.id])} onClick={() => setPick((p) => ({ ...p, [x.id]: true }))}>שנה ל"{x.to || "ללא חדר"}"</button>
         </div>
       )}
     </div>
@@ -415,7 +413,7 @@ function PullPart({ C, card, btn, students, rooms, currentUser, loadKey, saveKey
             )}
           </div>
           <div className="text-xs mb-2" style={{ color: C.steel }}>{g.d}</div>
-          {g.list.map((x) => renderRow(x))}
+          {g.list.map((x) => <Row key={x.id} x={x} />)}
         </div>
       ))}
 

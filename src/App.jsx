@@ -8191,6 +8191,281 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
     setPendingOrder({ items, supplierId: draft.supplierId, title: draft.title || "הזמנה", isRequest: !mayApprove, sourceLabel: draft.title || "הזמנה" });
   }
   function deleteDraft(id) { persistDrafts(drafts.filter((d) => d.id !== id)); }
+
+  // ---------- ייבוא הזמנה: הדבקת "שם מוצר + כמות" או קובץ אקסל/CSV ----------
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState("");
+  const [importFile, setImportFile] = useState(null); // { fileName, headers, data, nameCol, qtyCol }
+  const [importSupplier, setImportSupplier] = useState("__auto__");
+  const [importBusy, setImportBusy] = useState(false);
+  const [importSkip, setImportSkip] = useState([]); // indexes of preview rows the user removed
+  const [sheetPasteOpen, setSheetPasteOpen] = useState(false);
+  const [sheetPasteText, setSheetPasteText] = useState("");
+  const importFileRef = useRef(null);
+
+  const normImportName = (s) => String(s == null ? "" : s).replace(/["'׳״`]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+  const importNum = (v) => {
+    if (typeof v === "number") return v;
+    const t = String(v == null ? "" : v).trim().replace(",", ".");
+    return /^\d+(\.\d+)?$/.test(t) ? Number(t) : NaN;
+  };
+
+  /** טקסט מודבק -> שורות {name, qty}. כל שורה: "שם מוצר 3", "3 שם מוצר", "שם מוצר, 3" או עמודות מאקסל (טאב). */
+  function parseImportText(text) {
+    const rows = [];
+    String(text || "").split(/\r?\n/).forEach((raw) => {
+      const line = raw.replace(/^\s*[-•*·]+\s*/, "").trim();
+      if (!line) return;
+      const parts = line.split(/\t|;|,(?!\d)/).map((x) => x.trim()).filter(Boolean);
+      let name = "", qty = NaN;
+      if (parts.length >= 2) {
+        const texts = parts.filter((p) => isNaN(importNum(p)));
+        const nums = parts.filter((p) => !isNaN(importNum(p)));
+        name = texts.join(" ");
+        qty = nums.length ? importNum(nums[0]) : NaN;
+      } else {
+        const tail = line.match(/^(.*?\S)\s*[-–:x×*]?\s*(\d+(?:[.,]\d+)?)$/);
+        const head = line.match(/^(\d+(?:[.,]\d+)?)\s*[-–:x×*]?\s*(.+)$/);
+        if (tail && isNaN(importNum(tail[1]))) { name = tail[1]; qty = importNum(tail[2]); }
+        else if (head) { name = head[2]; qty = importNum(head[1]); }
+        else name = line;
+      }
+      name = name.replace(/[-–:x×*]\s*$/, "").trim();
+      if (!name) return;
+      rows.push({ name, qty: isNaN(qty) ? 1 : qty });
+    });
+    return rows;
+  }
+
+  /** קורא קובץ ומנחש איזו עמודה היא שם המוצר ואיזו הכמות (אפשר לשנות אחר כך) */
+  async function handleImportFile(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportBusy(true);
+    try {
+      const buf = await file.arrayBuffer();
+      const wb = XLSX.read(buf, { type: "array" });
+      const sheet = wb.Sheets[wb.SheetNames[0]];
+      const grid = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" });
+      const isText = (v) => String(v).trim() !== "" && isNaN(importNum(v));
+      // שורת הכותרות: השורה הראשונה עם לפחות שני תאים מלאים
+      let hIdx = grid.findIndex((r) => (r || []).filter((v) => String(v).trim() !== "").length >= 2);
+      if (hIdx < 0) hIdx = 0;
+      const width = Math.max(...grid.map((r) => (r || []).length), 1);
+      let headers = Array.from({ length: width }, (_, i) => String((grid[hIdx] || [])[i] ?? "").trim());
+      let data = grid.slice(hIdx + 1);
+      // אם שורת ה"כותרות" היא בעצם נתונים (שם + מספר) – אין כותרות
+      const hasNumHeader = headers.some((h) => h && !isNaN(importNum(h)));
+      if (hasNumHeader) { data = grid.slice(hIdx); headers = headers.map(() => ""); }
+      headers = headers.map((h, i) => h || `עמודה ${i + 1}`);
+      const colIsText = (i) => data.filter((r) => isText((r || [])[i])).length;
+      const colIsNum = (i) => data.filter((r) => !isNaN(importNum((r || [])[i])) && String((r || [])[i]).trim() !== "").length;
+      let nameCol = headers.findIndex((h) => /מוצר|שם|פריט|תיאור/.test(h));
+      if (nameCol < 0) nameCol = headers.map((_, i) => i).sort((a, b) => colIsText(b) - colIsText(a))[0];
+      let qtyCol = headers.findIndex((h, i) => i !== nameCol && /כמות|כמ'|יח'|qty/i.test(h));
+      if (qtyCol < 0) qtyCol = headers.findIndex((_, i) => i !== nameCol && colIsNum(i) > 0);
+      setImportFile({ fileName: file.name, headers, data, nameCol, qtyCol });
+      setImportText("");
+      setImportSkip([]);
+    } catch (err) {
+      console.error(err);
+      showToast("שגיאה בקריאת הקובץ. ודא שזה קובץ Excel או CSV תקין");
+    } finally {
+      setImportBusy(false);
+      if (importFileRef.current) importFileRef.current.value = "";
+    }
+  }
+
+  function importRowsFromFile(f) {
+    if (!f) return [];
+    return f.data
+      .map((r) => ({ name: String((r || [])[f.nameCol] ?? "").replace(/\s+/g, " ").trim(), qty: importNum((r || [])[f.qtyCol]) }))
+      .filter((r) => r.name && isNaN(importNum(r.name)) && !isNaN(r.qty) && r.qty > 0);
+  }
+
+  /** מוצא את המוצר במלאי: קודם שם זהה, ואחר כך התאמה חלקית אם יש רק מועמד אחד */
+  function matchImportProduct(name) {
+    const n = normImportName(name);
+    if (!n) return null;
+    const names = (p) => [normImportName(p.name), normImportName(p.orderName)].filter(Boolean);
+    const exact = products.find((p) => names(p).includes(n));
+    if (exact) return exact;
+    if (n.length < 3) return null;
+    const partial = products.filter((p) => names(p).some((pn) => pn.length >= 3 && (pn.includes(n) || n.includes(pn))));
+    return partial.length === 1 ? partial[0] : null;
+  }
+
+  /** שורות -> שורות הזמנה. מוצר שלא נמצא במלאי נכנס כשורה חופשית (כמו ב"לקנות") */
+  function importRowsToItems(rows, existing = []) {
+    const items = existing.map((it) => ({ ...it }));
+    rows.forEach((r) => {
+      const qty = Number(r.qty) || 0;
+      if (qty <= 0) return;
+      const real = matchImportProduct(r.name);
+      const idx = real
+        ? items.findIndex((it) => it.product.id === real.id)
+        : items.findIndex((it) => normImportName(it.product.name) === normImportName(r.name));
+      if (idx >= 0) { items[idx] = { ...items[idx], qty: (Number(items[idx].qty) || 0) + qty }; return; }
+      items.push({
+        product: real || { id: "imp-" + genId(), name: r.name, unit: "", price: 0, quantity: 0, supplierId: null },
+        qty,
+      });
+    });
+    return items;
+  }
+
+  function resetImport() {
+    setImportOpen(false); setImportText(""); setImportFile(null); setImportSupplier("__auto__"); setImportSkip([]);
+  }
+
+  function openImportedOrder(rows) {
+    if (rows.length === 0) { showToast("לא נמצאו שורות עם שם מוצר וכמות"); return; }
+    const items = importRowsToItems(rows);
+    let sid = importSupplier;
+    if (sid === "__auto__") {
+      const sids = new Set(items.filter((it) => !String(it.product.id).startsWith("imp-")).map((it) => it.product.supplierId || "__unassigned__"));
+      sid = sids.size === 1 ? [...sids][0] : "__unassigned__";
+    }
+    const supName = sid === "__unassigned__" ? "" : (suppliers.find((s) => s.id === sid)?.name || "");
+    setSelectedSupplierId(sid !== "__unassigned__" && suppliers.some((s) => s.id === sid) ? sid : "__manual__");
+    setEditingDraftId(null);
+    setPendingOrder({ items, title: supName ? `הזמנה — ${supName}` : "הזמנה מיובאת", supplierId: sid, isRequest: !mayApprove, sourceLabel: "ייבוא" });
+    resetImport();
+  }
+
+  /** הדבקת רשימה לתוך הזמנה/טיוטה שכבר פתוחה */
+  function addPastedToPending() {
+    const rows = parseImportText(sheetPasteText);
+    if (rows.length === 0) { showToast("הדבק שורות של שם מוצר וכמות"); return; }
+    setPendingOrder((po) => (po ? { ...po, items: importRowsToItems(rows, po.items) } : po));
+    setSheetPasteText(""); setSheetPasteOpen(false);
+    showToast(`נוספו ${rows.length} שורות להזמנה`);
+  }
+
+  function importPanel() {
+    const allRows = importFile ? importRowsFromFile(importFile) : parseImportText(importText);
+    const rows = allRows.filter((_, i) => !importSkip.includes(i));
+    const matchedCount = rows.filter((r) => matchImportProduct(r.name)).length;
+    if (!importOpen) {
+      return (
+        <button
+          onClick={() => setImportOpen(true)}
+          className="w-full py-2 mb-4 rounded-2xl text-sm font-bold"
+          style={{ background: C.kraft, color: C.ink, border: `1.5px dashed ${C.kraftDark}` }}
+        >
+          📥 ייבוא הזמנה — הדבקת מוצרים וכמויות או קובץ אקסל
+        </button>
+      );
+    }
+    const selStyle = { borderColor: C.kraftDark, background: C.kraft };
+    return (
+      <ShelfTag accent={C.brand} style={{ marginBottom: 16 }}>
+        <div className="flex items-center mb-2">
+          <span className="flex-1 font-bold" style={{ color: C.ink }}>📥 ייבוא הזמנה</span>
+          <button onClick={resetImport} className="text-sm px-2" style={{ color: C.steel }}>✕ סגור</button>
+        </div>
+
+        {!importFile && (
+          <>
+            <label className="text-xs font-bold block mb-1" style={{ color: C.steel }}>
+              הדבק כאן שם מוצר וכמות — שורה לכל מוצר (אפשר גם להעתיק שתי עמודות ישר מאקסל)
+            </label>
+            <textarea
+              value={importText}
+              onChange={(e) => { setImportText(e.target.value); setImportSkip([]); }}
+              rows={5}
+              placeholder={"ספרינג מנגו 2\nשוופס אפרסק 3\nקולה RC, 60"}
+              className="w-full p-2 rounded-2xl border text-sm mb-2"
+              style={selStyle}
+            />
+          </>
+        )}
+
+        <div className="flex items-center gap-2 mb-2">
+          <input ref={importFileRef} type="file" accept=".xlsx,.xls,.csv" onChange={handleImportFile} style={{ display: "none" }} />
+          <button
+            onClick={() => importFileRef.current?.click()}
+            className="flex-1 py-2 rounded-2xl text-sm font-bold"
+            style={{ background: C.kraft, color: C.ink, border: `1px solid ${C.kraftDark}` }}
+          >
+            {importBusy ? "קורא..." : importFile ? `📄 ${importFile.fileName} (החלף)` : "📄 או בחר קובץ Excel / CSV"}
+          </button>
+          {importFile && (
+            <button onClick={() => { setImportFile(null); setImportSkip([]); }} className="px-3 py-2 rounded-2xl text-sm" style={{ background: C.kraft, color: C.stamp }}>
+              הסר קובץ
+            </button>
+          )}
+        </div>
+
+        {importFile && (
+          <div className="flex gap-2 mb-2">
+            <label className="flex-1 text-xs" style={{ color: C.steel }}>
+              עמודת שם מוצר
+              <select value={importFile.nameCol} onChange={(e) => { setImportFile({ ...importFile, nameCol: Number(e.target.value) }); setImportSkip([]); }}
+                className="w-full p-2 rounded-2xl border text-sm" style={selStyle}>
+                {importFile.headers.map((h, i) => <option key={i} value={i}>{h}</option>)}
+              </select>
+            </label>
+            <label className="flex-1 text-xs" style={{ color: C.steel }}>
+              עמודת כמות
+              <select value={importFile.qtyCol} onChange={(e) => { setImportFile({ ...importFile, qtyCol: Number(e.target.value) }); setImportSkip([]); }}
+                className="w-full p-2 rounded-2xl border text-sm" style={selStyle}>
+                {importFile.headers.map((h, i) => <option key={i} value={i}>{h}</option>)}
+              </select>
+            </label>
+          </div>
+        )}
+
+        <label className="text-xs block mb-2" style={{ color: C.steel }}>
+          ספק
+          <select value={importSupplier} onChange={(e) => setImportSupplier(e.target.value)} className="w-full p-2 rounded-2xl border text-sm" style={selStyle}>
+            <option value="__auto__">אוטומטי — לפי הספק של המוצרים</option>
+            {suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            <option value="__unassigned__">ספק כללי (אבחר בהמשך)</option>
+          </select>
+        </label>
+
+        {allRows.length > 0 && (
+          <>
+            <div className="text-xs font-bold mb-1" style={{ color: C.steel }}>
+              {rows.length} שורות · {matchedCount} נמצאו במלאי ✓ · {rows.length - matchedCount} חדשים ➕
+            </div>
+            <div className="rounded-2xl mb-2" style={{ border: `1px solid ${C.kraftDark}`, maxHeight: 240, overflowY: "auto" }}>
+              {allRows.map((r, i) => {
+                if (importSkip.includes(i)) return null;
+                const m = matchImportProduct(r.name);
+                return (
+                  <div key={i} className="flex items-center gap-2 px-2 py-1 text-sm" style={{ borderTop: i ? `1px solid ${C.kraftDark}` : "none", background: C.kraft }}>
+                    <span style={{ width: 18, color: m ? C.sage : C.accent }}>{m ? "✓" : "➕"}</span>
+                    <span className="flex-1" style={{ color: C.ink }}>
+                      {r.name}
+                      {m && normImportName(m.name) !== normImportName(r.name) && (
+                        <span className="text-xs" style={{ color: C.steel }}> ← {m.name}</span>
+                      )}
+                    </span>
+                    <span className="font-bold" style={{ color: C.ink }}>{r.qty}</span>
+                    <button onClick={() => setImportSkip([...importSkip, i])} title="הסר שורה" style={{ color: C.stamp, padding: "0 4px" }}>✕</button>
+                  </div>
+                );
+              })}
+            </div>
+            <p className="text-xs mb-2" style={{ color: C.steel }}>
+              ✓ = מוצר שקיים במלאי. ➕ = שורה חופשית שתישלח לספק בשם שהוקלד (לא נוסף למלאי).
+            </p>
+          </>
+        )}
+
+        <button
+          onClick={() => openImportedOrder(rows)}
+          disabled={rows.length === 0}
+          className="w-full py-2 rounded-2xl text-sm font-bold"
+          style={{ background: rows.length ? C.brand : C.kraftDark, color: "#fff" }}
+        >
+          פתח הזמנה לבדיקה ({rows.length})
+        </button>
+      </ShelfTag>
+    );
+  }
   // Close the review sheet without saving, and forget which draft we were editing.
   function closePendingSheet() { setPendingOrder(null); setEditingDraftId(null); }
   // Edit a line inside the review sheet (used for both new orders and loaded drafts).
@@ -9300,6 +9575,30 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
             })()}
           </div>
 
+          {/* Paste a list of "product + qty" lines into this order */}
+          <div className="mb-3">
+            {!sheetPasteOpen ? (
+              <button onClick={() => setSheetPasteOpen(true)} className="text-xs font-bold" style={{ color: C.accent }}>
+                📋 הדבק רשימת מוצרים וכמויות
+              </button>
+            ) : (
+              <div>
+                <textarea
+                  value={sheetPasteText}
+                  onChange={(e) => setSheetPasteText(e.target.value)}
+                  rows={4}
+                  placeholder={"שם מוצר וכמות - שורה לכל מוצר\nספרינג מנגו 2\nשוופס אפרסק 3"}
+                  className="w-full p-2 rounded-2xl border text-sm mb-1"
+                  style={{ borderColor: C.kraftDark, background: C.kraft }}
+                />
+                <div className="flex gap-2">
+                  <button onClick={addPastedToPending} className="flex-1 py-2 rounded-2xl text-sm font-bold" style={{ background: C.brand, color: "#fff" }}>הוסף להזמנה</button>
+                  <button onClick={() => { setSheetPasteOpen(false); setSheetPasteText(""); }} className="px-3 py-2 rounded-2xl text-sm" style={{ background: C.kraft, color: C.ink }}>ביטול</button>
+                </div>
+              </div>
+            )}
+          </div>
+
           {!isRequest && (
             <div className="mb-3">
               <label className="text-xs font-bold block mb-1" style={{ color: C.steel }}>פתיח ההודעה (נשלח בראש ההזמנה)</label>
@@ -9798,6 +10097,7 @@ function OrderTab({ lowStock, products, persistProducts, settings, persistSettin
           </div>
         </details>
       )}
+      {importPanel()}
       <div className="flex gap-2 mb-4 overflow-x-auto pb-1">
         <button
           onClick={() => setOrderMode("stock")}
