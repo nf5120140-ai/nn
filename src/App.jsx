@@ -14786,8 +14786,36 @@ function PersonalPurchasesAdmin({ products, personalPurchases, persistPersonalPu
   const [adding, setAdding] = useState(false);
   const [search, setSearch] = useState("");
   const [filterPerson, setFilterPerson] = useState("all");
+  const [scanning, setScanning] = useState(false);
 
   const list = Array.isArray(personalPurchases) ? personalPurchases : [];
+
+  // ברקוד: התאמה גם עם/בלי 0 מוביל (UPC-A מול EAN-13)
+  const sameCode = (a, b) => {
+    a = String(a || "").trim(); b = String(b || "").trim();
+    if (!a || !b) return false;
+    return a === b || "0" + a === b || a === "0" + b;
+  };
+  const findByCode = (code) => products.find((p) => sameCode(p.barcode, code));
+
+  async function addByBarcode(code) {
+    const product = findByCode(code);
+    if (!product) {
+      showToast(`ברקוד ${code} לא נמצא במלאי – חפש לפי שם`);
+      setAdding(true);
+      setSearch("");
+      return;
+    }
+    // אם כבר יש לי רישום פתוח של אותו מוצר – מוסיפים כמות במקום שורה חדשה
+    const existing = list.find((e) => !e.paid && e.productId === product.id && e.byId === currentUser.id);
+    if (existing) {
+      await persistPersonalPurchases(list.map((e) => (e.id === existing.id ? { ...e, qty: (Number(e.qty) || 1) + 1 } : e)));
+      showToast(`${product.name} – כמות ${(Number(existing.qty) || 1) + 1}`);
+    } else {
+      await addItem(product);
+      showToast(`נוסף: ${product.name}`);
+    }
+  }
 
   // Who has entries (so a manager can track their own separately from others).
   const buyers = Array.from(new Set(list.map((e) => e.byId))).map((id) => ({
@@ -14836,7 +14864,7 @@ function PersonalPurchasesAdmin({ products, personalPurchases, persistPersonalPu
   }
 
   const pickable = products
-    .filter((p) => !search || (p.name || "").includes(search))
+    .filter((p) => !search || (p.name || "").includes(search) || (p.barcode || "").includes(search.trim()))
     .slice(0, 30);
 
   const fmtDate = (ts) => new Date(ts).toLocaleString("he-IL", { day: "numeric", month: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -14872,20 +14900,41 @@ function PersonalPurchasesAdmin({ products, personalPurchases, persistPersonalPu
         </div>
       </div>
 
-      <button
-        onClick={() => setAdding((v) => !v)}
-        className="w-full py-3 rounded-2xl font-bold mb-3"
-        style={{ background: adding ? C.kraft : C.ink, color: adding ? C.brand : C.paper, border: adding ? `1px solid ${C.kraftDark}` : "none" }}
-      >
-        {adding ? "סגור" : "➕ הוסף מוצר שלקחתי"}
-      </button>
+      <div className="flex gap-2 mb-3">
+        <button
+          onClick={() => setAdding((v) => !v)}
+          className="flex-1 py-3 rounded-2xl font-bold"
+          style={{ background: adding ? C.kraft : C.ink, color: adding ? C.brand : C.paper, border: adding ? `1px solid ${C.kraftDark}` : "none" }}
+        >
+          {adding ? "סגור" : "➕ הוסף מוצר שלקחתי"}
+        </button>
+        <button
+          onClick={() => setScanning(true)}
+          className="px-4 py-3 rounded-2xl font-bold"
+          style={{ background: C.mustard, color: C.ink }}
+          title="סריקת ברקוד"
+        >
+          📷 סרוק
+        </button>
+      </div>
+
+      {scanning && (
+        <BarcodeScanner
+          onDetected={(code) => { setScanning(false); addByBarcode(code); }}
+          onClose={() => setScanning(false)}
+        />
+      )}
 
       {adding && (
         <ShelfTag accent={C.accent} style={{ marginBottom: 12 }}>
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="חיפוש מוצר..."
+            onKeyDown={(e) => {
+              // סורק ברקוד חיצוני (מקלדת) שולח Enter בסוף
+              if (e.key === "Enter" && /^\d{6,14}$/.test(search.trim())) { e.preventDefault(); addByBarcode(search.trim()); setSearch(""); }
+            }}
+            placeholder="חיפוש מוצר או ברקוד..."
             className="w-full p-2 rounded-2xl border mb-2 text-sm"
             style={{ borderColor: C.kraftDark }}
             autoFocus
